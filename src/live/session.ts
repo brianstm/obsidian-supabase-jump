@@ -265,7 +265,7 @@ export class LiveSession {
 	}
 
 	private scheduleFlush(delay: number): void {
-		if (this.flushTimer !== null) return;
+		if (this.disposed || this.flushTimer !== null) return;
 		this.flushTimer = window.setTimeout(() => {
 			this.flushTimer = null;
 			this.flush();

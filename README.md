@@ -77,6 +77,8 @@ Self-hosting, or don't want to create a token? Press **Copy SQL** and run it in 
 2. Pick a **Vault ID**. Use the same one on every device that should share this vault.
 3. Press **Connect**.
 
+On a hosted Supabase project, the first time you press **Connect**, Supabase will email you a confirmation link. Clicking it redirects to `http://localhost:3000` and shows a page that fails to load. That is expected because Supabase redirects to its default site URL after confirming. Your email is already confirmed once that page opens, so go back to Obsidian and press **Connect** again. You can also skip this by turning off email confirmation in Supabase under **Authentication → Providers → Email** first.
+
 That's it. On your other devices, install the plugin, use the same details and the same vault ID, and press connect.
 
 ## Using it
@@ -177,7 +179,7 @@ group by tag order by count desc;
 
 **Self-hosted and something isn't working.** The [self-hosting guide](SELF_HOSTING.md#troubleshooting) has a troubleshooting section for connection, HTTPS, websocket and upload problems.
 
-**Email not confirmed.** Click the link Supabase emailed you and press connect again. You can also turn off email confirmation in Supabase under **Authentication → Providers → Email**.
+**Email not confirmed.** Click the link Supabase emailed you, then go back to Obsidian and press connect again. The link will redirect to `http://localhost:3000` and look like it failed to load, which is normal. Your email is already confirmed once that page opens. You can also turn off email confirmation in Supabase under **Authentication → Providers → Email**.
 
 **A message says the database is missing new columns.** Run the setup again. Your notes are not touched, it only adds what is missing.
 

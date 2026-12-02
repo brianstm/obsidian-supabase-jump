@@ -28,10 +28,11 @@ export default class SupaBaseJumpPlugin extends Plugin {
 	private statusTimer: number | null = null;
 	private servicesRunning = false;
 	private startedOnce = false;
+	private unloaded = false;
 	private settingTab: SupaBaseJumpSettingTab | null = null;
 
 	get pluginDir(): string {
-		return this.manifest.dir ?? normalizePath(`${this.app.vault.configDir}/plugins/${this.manifest.id}`);
+		return normalizePath(this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`);
 	}
 
 	async onload(): Promise<void> {
@@ -76,6 +77,7 @@ export default class SupaBaseJumpPlugin extends Plugin {
 		this.renderStatus();
 
 		this.app.workspace.onLayoutReady(() => {
+			if (this.unloaded) return;
 			this.registerVaultEvents();
 			this.registerResumeEvents();
 			this.registerEvent(this.app.workspace.on("active-leaf-change", () => this.queueStatus()));
@@ -84,13 +86,19 @@ export default class SupaBaseJumpPlugin extends Plugin {
 	}
 
 	onunload(): void {
+		this.unloaded = true;
 		this.stopServices();
 		this.connection.dispose();
-		if (this.statusTimer !== null) window.clearTimeout(this.statusTimer);
+		this.settingTab?.dispose();
+		if (this.statusTimer !== null) {
+			window.clearTimeout(this.statusTimer);
+			this.statusTimer = null;
+		}
 	}
 
 	private async boot(): Promise<void> {
 		await this.sync.loadState();
+		if (this.unloaded) return;
 		if (this.isConfigured()) await this.connection.connect();
 	}
 
@@ -155,15 +163,13 @@ export default class SupaBaseJumpPlugin extends Plugin {
 
 	async onSettingChanged(key: string): Promise<void> {
 		switch (key) {
-			case "vaultId":
-				if (this.servicesRunning) {
-					this.stopServices();
-					await this.sync.loadState();
-					this.startServices();
-				} else {
-					await this.sync.loadState();
-				}
+			case "vaultId": {
+				const wasRunning = this.servicesRunning;
+				if (wasRunning) this.stopServices();
+				await this.sync.loadState();
+				if (wasRunning && !this.unloaded) this.startServices();
 				break;
+			}
 			case "syncIntervalMinutes":
 				if (this.servicesRunning) this.sync.startAutoSync();
 				break;
@@ -189,16 +195,18 @@ export default class SupaBaseJumpPlugin extends Plugin {
 	async connect(): Promise<void> {
 		this.stopServices();
 		await this.connection.signOut();
+		if (this.unloaded) return;
 		await this.connection.connect(true);
 	}
 
 	async signOut(): Promise<void> {
 		this.stopServices();
 		await this.connection.signOut();
-		new Notice("Supabase jump: signed out");
+		if (!this.unloaded) new Notice("Supabase jump: signed out");
 	}
 
 	private onConnectionChange(state: ConnectionState): void {
+		if (this.unloaded) return;
 		if (state === "online") this.startServices();
 		else if (state === "signed-out") this.stopServices();
 		this.queueStatus();
@@ -206,7 +214,7 @@ export default class SupaBaseJumpPlugin extends Plugin {
 	}
 
 	private startServices(): void {
-		if (!this.connection.ready) return;
+		if (this.unloaded || !this.connection.ready) return;
 		if (!this.settings.vaultId) {
 			new Notice("Supabase jump: connected. Set a vault ID in settings to start syncing.", 8000);
 			return;
@@ -232,7 +240,6 @@ export default class SupaBaseJumpPlugin extends Plugin {
 	}
 
 	private stopServices(): void {
-		if (!this.servicesRunning) return;
 		this.servicesRunning = false;
 		this.live.disable();
 		this.sync.stop();
@@ -252,11 +259,13 @@ export default class SupaBaseJumpPlugin extends Plugin {
 	private resumeAt = 0;
 
 	private async onResume(): Promise<void> {
+		if (this.unloaded) return;
 		const now = Date.now();
 		if (now - this.resumeAt < 2000) return;
 		this.resumeAt = now;
 		if (!this.isConfigured()) return;
 		await this.connection.resume();
+		if (this.unloaded) return;
 		if (this.connection.ready && this.servicesRunning) {
 			this.live.resync();
 			await this.sync.resume();
@@ -288,10 +297,10 @@ export default class SupaBaseJumpPlugin extends Plugin {
 	}
 
 	private queueStatus(): void {
-		if (this.statusTimer !== null) return;
+		if (this.unloaded || this.statusTimer !== null) return;
 		this.statusTimer = window.setTimeout(() => {
 			this.statusTimer = null;
-			this.renderStatus();
+			if (!this.unloaded) this.renderStatus();
 		}, 150);
 	}
 

@@ -5,6 +5,15 @@ All notable changes to SupaBase Jump will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2026-12-02
+
+### Fixed
+
+- Syncing a large vault with long or non-ASCII paths could fail with a "Request headers too large" error when fetching note contents in batches
+- Disabling the plugin did not stop in-flight syncs, connection retries or the Realtime socket until Obsidian was restarted
+- Full sync now double-checks the filesystem before treating a tracked file as deleted, and incremental fetches also go through the mass-delete check
+- Added a note in the README and sign-up notice about Supabase's email confirmation link redirecting to `http://localhost:3000`
+
 ## [1.2.0] - 2026-11-20
 
 Run **Database setup → Run setup** again after updating (or paste the new SQL by hand). Everything keeps working without it, but version history, private live channels and smarter conflict handling need it.

@@ -24,6 +24,13 @@ export class SupaBaseJumpSettingTab extends PluginSettingTab {
 		}
 	}
 
+	dispose(): void {
+		if (this.vaultIdTimer !== null) {
+			window.clearTimeout(this.vaultIdTimer);
+			this.vaultIdTimer = null;
+		}
+	}
+
 	getControlValue(key: string): unknown {
 		const s = this.plugin.settings;
 		if (key === "excludedFolders") return s.excludedFolders.join("\n");

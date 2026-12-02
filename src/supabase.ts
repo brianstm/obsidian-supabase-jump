@@ -32,19 +32,26 @@ export class Connection {
 	private retryTimer: number | null = null;
 	private retryStep = 0;
 	private connecting: Promise<boolean> | null = null;
+	private _disposed = false;
 
 	constructor(private host: ConnectionHost) {}
 
+	get disposed(): boolean {
+		return this._disposed;
+	}
+
 	get ready(): boolean {
-		return this.client !== null && this.userId !== null && this.state === "online";
+		return !this._disposed && this.client !== null && this.userId !== null && this.state === "online";
 	}
 
 	onChange(cb: (state: ConnectionState) => void): () => void {
+		if (this._disposed) return () => {};
 		this.listeners.add(cb);
 		return () => this.listeners.delete(cb);
 	}
 
 	private setState(state: ConnectionState, error = ""): void {
+		if (this._disposed) return;
 		this.lastError = error;
 		if (this.state === state) return;
 		this.state = state;
@@ -52,14 +59,17 @@ export class Connection {
 	}
 
 	connect(interactive = false): Promise<boolean> {
+		if (this._disposed) return Promise.resolve(false);
 		if (this.connecting) return this.connecting;
-		this.connecting = this.doConnect(interactive).finally(() => {
-			this.connecting = null;
+		const p = this.doConnect(interactive).finally(() => {
+			if (this.connecting === p) this.connecting = null;
 		});
-		return this.connecting;
+		this.connecting = p;
+		return p;
 	}
 
 	private async doConnect(interactive: boolean): Promise<boolean> {
+		if (this._disposed) return false;
 		this.clearRetry();
 		const { supabaseUrl, supabaseAnonKey, email } = this.host.settings;
 		const password = this.host.getPassword();
@@ -95,13 +105,22 @@ export class Connection {
 			});
 		}
 
+		const client = this.client;
 		try {
-			const ok = await this.signIn(email, password, interactive);
+			const ok = await this.signIn(client, email, password, interactive);
+			if (this._disposed || this.client !== client) {
+				this.teardownClient(client);
+				return false;
+			}
 			if (!ok) return false;
 			this.retryStep = 0;
 			this.setState("online");
 			return true;
 		} catch (err) {
+			if (this._disposed || this.client !== client) {
+				this.teardownClient(client);
+				return false;
+			}
 			if (isNetworkError(err)) {
 				this.setState("offline", "No connection");
 				this.scheduleRetry();
@@ -114,11 +133,9 @@ export class Connection {
 		}
 	}
 
-	private async signIn(email: string, password: string, interactive: boolean): Promise<boolean> {
-		const client = this.client;
-		if (!client) return false;
-
+	private async signIn(client: SupabaseClient, email: string, password: string, interactive: boolean): Promise<boolean> {
 		const { data, error } = await client.auth.signInWithPassword({ email, password });
+		if (this._disposed || this.client !== client) return false;
 
 		if (!error && data.user) {
 			this.userId = data.user.id;
@@ -142,7 +159,7 @@ export class Connection {
 		}
 
 		if (error.code === "invalid_credentials" && interactive) {
-			return this.signUp(email, password);
+			return this.signUp(client, email, password);
 		}
 
 		this.setState("error", error.message);
@@ -150,10 +167,9 @@ export class Connection {
 		return false;
 	}
 
-	private async signUp(email: string, password: string): Promise<boolean> {
-		const client = this.client;
-		if (!client) return false;
+	private async signUp(client: SupabaseClient, email: string, password: string): Promise<boolean> {
 		const { data, error } = await client.auth.signUp({ email, password });
+		if (this._disposed || this.client !== client) return false;
 
 		if (error) {
 			this.setState("error", error.message);
@@ -170,7 +186,7 @@ export class Connection {
 		if (!data.session || !data.user) {
 			this.setState("signed-out", "Email not confirmed");
 			new Notice(
-				"Supabase jump: account created. Check your inbox, click the confirmation link, then press connect again.",
+				"Supabase jump: account created. Check your inbox, click the confirmation link (it's fine if the localhost page fails to load), then press connect again.",
 				12000,
 			);
 			return false;
@@ -183,45 +199,56 @@ export class Connection {
 
 	async signOut(): Promise<void> {
 		this.clearRetry();
+		this.connecting = null;
 		const client = this.client;
+		this.client = null;
+		this.userId = null;
 		if (client) {
 			try {
 				await client.removeAllChannels();
+				await client.realtime.disconnect();
+				await client.auth.stopAutoRefresh();
 				await client.auth.signOut();
 			} catch (err) {
 				console.warn("Supabase jump: sign out had a problem", err);
 			}
 		}
-		this.client = null;
-		this.userId = null;
 		this.setState("signed-out");
 	}
 
 	pause(): void {
+		if (this._disposed) return;
 		void this.client?.auth.stopAutoRefresh();
 	}
 
 	async resume(): Promise<void> {
-		if (!this.client) return;
+		const client = this.client;
+		if (this._disposed || !client) return;
 		if (this.state === "offline" || this.state === "error") {
 			await this.connect();
 			return;
 		}
 		if (this.state !== "online") return;
 		try {
-			await this.client.auth.startAutoRefresh();
-			const { data } = await this.client.auth.getSession();
+			await client.auth.startAutoRefresh();
+			if (this._disposed || this.client !== client) {
+				this.teardownClient(client);
+				return;
+			}
+			const { data } = await client.auth.getSession();
+			if (this._disposed || this.client !== client) return;
 			if (!data.session) {
 				await this.connect();
 				return;
 			}
-			if (!this.client.realtime.isConnected()) this.client.realtime.connect();
+			if (!client.realtime.isConnected()) client.realtime.connect();
 		} catch (err) {
-			console.warn("Supabase jump: resume check failed", err);
+			if (!this._disposed) console.warn("Supabase jump: resume check failed", err);
 		}
 	}
 
 	markOffline(): void {
+		if (this._disposed) return;
 		if (this.state === "online") {
 			this.setState("offline", "No connection");
 			this.scheduleRetry();
@@ -229,12 +256,12 @@ export class Connection {
 	}
 
 	private scheduleRetry(): void {
-		if (this.retryTimer !== null) return;
+		if (this._disposed || this.retryTimer !== null) return;
 		const delay = RETRY_STEPS_MS[Math.min(this.retryStep, RETRY_STEPS_MS.length - 1)] ?? 60000;
 		this.retryStep++;
 		this.retryTimer = window.setTimeout(() => {
 			this.retryTimer = null;
-			void this.connect();
+			if (!this._disposed) void this.connect();
 		}, delay);
 	}
 
@@ -245,15 +272,21 @@ export class Connection {
 		}
 	}
 
+	private teardownClient(client: SupabaseClient): void {
+		void client.removeAllChannels();
+		void client.realtime.disconnect();
+		void client.auth.stopAutoRefresh();
+	}
+
 	dispose(): void {
+		this._disposed = true;
 		this.clearRetry();
+		this.connecting = null;
 		this.listeners.clear();
 		const client = this.client;
 		this.client = null;
 		this.userId = null;
-		if (client) {
-			void client.removeAllChannels();
-			void client.auth.stopAutoRefresh();
-		}
+		this.state = "signed-out";
+		if (client) this.teardownClient(client);
 	}
 }

@@ -63,12 +63,19 @@ const META_COLUMNS = "id,path,is_binary,storage_path,platform,mtime,size,deleted
 const DEVICE_COLUMNS = ",device_id,device_name";
 const PAGE_SIZE = 1000;
 const CONTENT_BATCH_BYTES = 1_500_000;
+const CONTENT_BATCH_ROWS = 200;
+const CONTENT_BATCH_URL_CHARS = 6000;
 const FLUSH_DELAY_MS = 700;
 const FLUSH_MAX_WAIT_MS = 4000;
 const CONFIG_POLL_MS = 5000;
 const FALLBACK_POLL_MS = 20000;
 const CURSOR_SLACK_MS = 2 * 60 * 1000;
 const CONCURRENCY = 4;
+
+function encodedIdLength(id: string): number {
+	const val = /[,()]/.test(id) ? `"${id}"` : id;
+	return new URLSearchParams({ _: val }).toString().length + 1;
+}
 
 export function toRowId(vaultId: string, filePath: string): string {
 	return `${vaultId}::${filePath.replace(/\//g, "__SLASH__")}`;
@@ -143,6 +150,7 @@ export class SyncEngine {
 	private retryDelay = 2000;
 
 	private running = 0;
+	private runId = 0;
 	private fullSyncPromise: Promise<void> | null = null;
 	private fetchPromise: Promise<void> | null = null;
 
@@ -207,6 +215,10 @@ export class SyncEngine {
 	private end(): void {
 		this.running = Math.max(0, this.running - 1);
 		this.host.onActivity();
+	}
+
+	private cancelled(run: number): boolean {
+		return run !== this.runId || this.host.connection.disposed;
 	}
 
 	async loadState(): Promise<void> {
@@ -528,26 +540,43 @@ export class SyncEngine {
 		return data.content ?? "";
 	}
 
-	private async fillContent(rows: VaultFileRow[]): Promise<void> {
+	private async fillContent(rows: VaultFileRow[], run?: number): Promise<void> {
 		const need = rows.filter((r) => !r.is_binary && r.content === undefined);
 		let batch: VaultFileRow[] = [];
 		let bytes = 0;
-		const run = async () => {
+		let urlChars = 0;
+		const runBatch = async () => {
 			if (batch.length === 0) return;
+			if (run !== undefined && this.cancelled(run)) return;
 			const ids = batch.map((r) => r.id);
 			const { data, error } = await this.client.from(DB_TABLE).select("id,content").in("id", ids);
+			if (run !== undefined && this.cancelled(run)) return;
 			if (error) throw new Error(error.message);
 			const map = new Map((data as { id: string; content: string | null }[]).map((d) => [d.id, d.content]));
-			for (const r of batch) r.content = map.get(r.id) ?? "";
+			for (const r of batch) {
+				if (map.has(r.id)) r.content = map.get(r.id) ?? "";
+			}
 			batch = [];
 			bytes = 0;
+			urlChars = 0;
 		};
 		for (const row of need) {
+			if (run !== undefined && this.cancelled(run)) return;
+			const rowBytes = row.size || 0;
+			const idChars = encodedIdLength(row.id);
+			if (
+				batch.length > 0 &&
+				(batch.length >= CONTENT_BATCH_ROWS ||
+					bytes + rowBytes > CONTENT_BATCH_BYTES ||
+					urlChars + idChars > CONTENT_BATCH_URL_CHARS)
+			) {
+				await runBatch();
+			}
 			batch.push(row);
-			bytes += row.size || 0;
-			if (bytes >= CONTENT_BATCH_BYTES || batch.length >= 200) await run();
+			bytes += rowBytes;
+			urlChars += idChars;
 		}
-		await run();
+		await runBatch();
 	}
 
 	private async deleteLocal(path: string): Promise<void> {
@@ -579,7 +608,7 @@ export class SyncEngine {
 		if (this.live?.isLive(path) && !row.deleted && !row.is_binary) {
 			const text = this.live.currentText(path);
 			const canMerge = text !== null && entry?.h !== undefined && hashString(text) === entry.h;
-			if (row.content === undefined) await this.fillContent([row]);
+			if (row.content === undefined) row.content = await this.fetchContent(row.id);
 			if (this.live.handleRemoteRow(path, row, canMerge)) {
 				this.state.set(path, { h: hashString(row.content ?? ""), lm: -1, ls: -1, ru: row.updated_at });
 				return;
@@ -660,7 +689,7 @@ export class SyncEngine {
 			this.state.set(path, { lm: stat.mtime, ls: stat.size, ru: row.updated_at });
 			return true;
 		}
-		if (row.content === undefined) await this.fillContent([row]);
+		if (row.content === undefined) row.content = await this.fetchContent(row.id);
 		const local = this.live?.currentText(path) ?? (await this.readText(path));
 		const h = hashString(local);
 		if (h !== hashString(row.content ?? "")) return false;
@@ -669,23 +698,27 @@ export class SyncEngine {
 	}
 
 	fullSync(opts: { silent?: boolean } = {}): Promise<void> {
+		if (this.host.connection.disposed) return Promise.resolve();
 		if (this.fullSyncPromise) return this.fullSyncPromise;
-		this.fullSyncPromise = this.doFullSync(opts.silent ?? false).finally(() => {
-			this.fullSyncPromise = null;
+		const p = this.doFullSync(opts.silent ?? false).finally(() => {
+			if (this.fullSyncPromise === p) this.fullSyncPromise = null;
 		});
-		return this.fullSyncPromise;
+		this.fullSyncPromise = p;
+		return p;
 	}
 
-	private async listRemote(sinceIso?: string): Promise<VaultFileRow[]> {
+	private async listRemote(sinceIso?: string, run?: number): Promise<VaultFileRow[]> {
 		const rows: VaultFileRow[] = [];
 		const cols = this.columns();
 		for (let from = 0; ; from += PAGE_SIZE) {
+			if (run !== undefined && this.cancelled(run)) return [];
 			let q = this.client
 				.from(DB_TABLE)
 				.select(cols)
 				.eq("vault_id", this.settings.vaultId);
 			if (sinceIso) q = q.gte("updated_at", sinceIso);
 			const { data, error } = await q.order("id").range(from, from + PAGE_SIZE - 1);
+			if (run !== undefined && this.cancelled(run)) return [];
 			if (error) throw new Error(error.message);
 			const page = (data ?? []) as unknown as VaultFileRow[];
 			rows.push(...page);
@@ -731,21 +764,27 @@ export class SyncEngine {
 			return;
 		}
 
+		const run = this.runId;
 		this.begin();
 		const errors: string[] = [];
 		try {
 			await this.checkSchema();
+			if (this.cancelled(run)) return;
 			await this.flushQueue();
+			if (this.cancelled(run)) return;
 
-			const rows = await this.listRemote();
+			const rows = await this.listRemote(undefined, run);
+			if (this.cancelled(run)) return;
 			const remote = new Map(rows.map((r) => [r.path, r]));
 			const local = new Set(await this.listLocal());
+			if (this.cancelled(run)) return;
 			const all = new Set<string>([...local, ...remote.keys(), ...this.state.paths()]);
 
 			const plan: { path: string; decision: Decision; row?: VaultFileRow; stat: { mtime: number; size: number } | null }[] = [];
 			let newest = "";
 
 			for (const path of all) {
+				if (this.cancelled(run)) return;
 				const row = remote.get(path);
 				if (row && row.updated_at > newest) newest = row.updated_at;
 				if (this.shouldSkip(path)) continue;
@@ -753,7 +792,7 @@ export class SyncEngine {
 				if (row && this.live?.isLive(path) && !row.deleted) continue;
 
 				const entry = this.state.get(path);
-				const stat = local.has(path) ? await this.statLocal(path) : null;
+				const stat = local.has(path) || entry ? await this.statLocal(path) : null;
 				const localChanged = stat ? await this.localChanged(path, entry, stat) : false;
 				const decision = decide({
 					localExists: stat !== null,
@@ -767,9 +806,11 @@ export class SyncEngine {
 				});
 				if (decision !== "none") plan.push({ path, decision, row, stat });
 			}
+			if (this.cancelled(run)) return;
 
 			const removals = plan.filter((p) => p.decision === "delete-remote" || p.decision === "delete-local").length;
 			const approved = this.allowMassDelete && !silent;
+			let skippedMassDelete = false;
 			if (removals > 50 && removals > this.state.size * 0.3 && !approved) {
 				new Notice(
 					`Supabase jump: this sync wanted to delete ${removals} files, which looks wrong. Deletes were skipped this time. If you really removed that many files, run sync again from the command palette.`,
@@ -779,26 +820,29 @@ export class SyncEngine {
 					const d = plan[i]?.decision;
 					if (d === "delete-remote" || d === "delete-local") plan.splice(i, 1);
 				}
-				this.allowMassDelete = true;
-			} else {
-				this.allowMassDelete = false;
+				skippedMassDelete = true;
 			}
 
 			const contentRows = plan
 				.filter((p) => p.row && !p.row.is_binary && ["pull", "conflict", "compare"].includes(p.decision))
 				.map((p) => p.row as VaultFileRow);
-			await this.fillContent(contentRows);
+			await this.fillContent(contentRows, run);
+			if (this.cancelled(run)) return;
 
 			await runPool(plan, CONCURRENCY, async (item) => {
+				if (this.cancelled(run)) return;
 				try {
 					await this.execute(item.decision, item.path, item.row, item.stat, { allowPush: true });
 				} catch (err) {
+					if (this.cancelled(run)) return;
 					if (isNetworkError(err)) throw err;
 					errors.push(item.path);
 					console.error(`Supabase jump: could not sync "${item.path}"`, err);
 				}
 			});
+			if (this.cancelled(run)) return;
 
+			this.allowMassDelete = skippedMassDelete;
 			this.state.setCursor(newest);
 			await this.state.flush();
 			this.settings.lastSyncTime = Date.now();
@@ -809,18 +853,21 @@ export class SyncEngine {
 				new Notice(n > 0 ? `Supabase jump: sync done, ${n} file${n > 1 ? "s" : ""} had problems (see console)` : "Supabase jump: everything is in sync");
 			}
 		} catch (err) {
+			if (this.cancelled(run)) return;
 			this.handleError("Sync", err, silent);
 		} finally {
-			this.end();
+			if (this.runId === run) this.end();
 		}
 	}
 
 	fetchChanges(opts: { silent?: boolean } = {}): Promise<void> {
+		if (this.host.connection.disposed) return Promise.resolve();
 		if (this.fetchPromise) return this.fetchPromise;
-		this.fetchPromise = this.doFetchChanges(opts.silent ?? true).finally(() => {
-			this.fetchPromise = null;
+		const p = this.doFetchChanges(opts.silent ?? true).finally(() => {
+			if (this.fetchPromise === p) this.fetchPromise = null;
 		});
-		return this.fetchPromise;
+		this.fetchPromise = p;
+		return p;
 	}
 
 	private async doFetchChanges(silent: boolean): Promise<void> {
@@ -833,37 +880,51 @@ export class SyncEngine {
 			await this.fullSync({ silent });
 			return;
 		}
+		const run = this.runId;
 		this.begin();
 		try {
 			await this.checkSchema();
+			if (this.cancelled(run)) return;
 			const since = new Date(Date.parse(this.state.cursor) - CURSOR_SLACK_MS).toISOString();
-			const rows = await this.listRemote(since);
+			const rows = await this.listRemote(since, run);
+			if (this.cancelled(run)) return;
 			let newest = this.state.cursor;
 			const relevant = rows.filter((r) => {
 				if (r.updated_at > newest) newest = r.updated_at;
 				return this.state.get(r.path)?.ru !== r.updated_at;
 			});
-			await this.fillContent(relevant.filter((r) => !r.is_binary && !r.deleted));
+			const deletes = relevant.filter((r) => r.deleted && this.state.get(r.path)).length;
+			if (deletes > 50 && deletes > this.state.size * 0.3) {
+				await this.fullSync({ silent });
+				return;
+			}
+			await this.fillContent(relevant.filter((r) => !r.is_binary && !r.deleted), run);
+			if (this.cancelled(run)) return;
 			for (const row of relevant) {
+				if (this.cancelled(run)) return;
 				try {
 					await this.applyRow(row, { allowPush: true });
 				} catch (err) {
+					if (this.cancelled(run)) return;
 					if (isNetworkError(err)) throw err;
 					console.error(`Supabase jump: could not apply "${row.path}"`, err);
 				}
 			}
+			if (this.cancelled(run)) return;
 			this.state.setCursor(newest);
 			this.settings.lastSyncTime = Date.now();
 			await this.host.saveSettings();
 			if (!silent) new Notice("Supabase jump: up to date");
 		} catch (err) {
+			if (this.cancelled(run)) return;
 			this.handleError("Fetch", err, silent);
 		} finally {
-			this.end();
+			if (this.runId === run) this.end();
 		}
 	}
 
 	private handleError(what: string, err: unknown, silent: boolean): void {
+		if (this.host.connection.disposed) return;
 		if (isNetworkError(err)) {
 			this.host.connection.markOffline();
 			return;
@@ -878,6 +939,7 @@ export class SyncEngine {
 
 	startRealtime(): void {
 		this.stopRealtime();
+		if (this.host.connection.disposed) return;
 		const client = this.host.connection.client;
 		const vaultId = this.settings.vaultId;
 		if (!client || !vaultId) return;
@@ -889,7 +951,8 @@ export class SyncEngine {
 				"postgres_changes",
 				{ event: "*", schema: "public", table: DB_TABLE, filter: `vault_id=eq.${vaultId}` },
 				(payload) => {
-					if (this.channel !== channel) return;
+					if (this.channel !== channel || this.host.connection.disposed) return;
+					const run = this.runId;
 					const row = payload.eventType === "DELETE" ? null : (payload.new);
 					if (!row) {
 						const oldId = (payload.old as Partial<VaultFileRow>).id;
@@ -898,7 +961,9 @@ export class SyncEngine {
 							void this.applyRow(
 								{ id: oldId ?? "", path, deleted: true, updated_at: new Date().toISOString(), is_binary: isBinary(path), storage_path: null, platform: "all", mtime: 0, size: 0, user_id: "", vault_id: vaultId },
 								{ allowPush: false },
-							).catch((err) => console.error("Supabase jump: realtime delete failed", err));
+							).catch((err) => {
+								if (!this.cancelled(run)) console.error("Supabase jump: realtime delete failed", err);
+							});
 						}
 						return;
 					}
@@ -907,14 +972,17 @@ export class SyncEngine {
 					this.begin();
 					this.applyRow(row, { allowPush: false })
 						.catch((err) => {
+							if (this.cancelled(run)) return;
 							if (isNetworkError(err)) this.host.connection.markOffline();
 							else console.error(`Supabase jump: could not apply change to "${row.path}"`, err);
 						})
-						.finally(() => this.end());
+						.finally(() => {
+							if (this.runId === run) this.end();
+						});
 				},
 			)
 			.subscribe((status) => {
-				if (this.channel !== channel) return;
+				if (this.channel !== channel || this.host.connection.disposed) return;
 				if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
 					const wasDown = !this.channelJoined;
 					this.channelJoined = true;
@@ -949,9 +1017,9 @@ export class SyncEngine {
 	}
 
 	private startFallbackPoll(): void {
-		if (this.fallbackPollId !== null) return;
+		if (this.host.connection.disposed || this.fallbackPollId !== null) return;
 		this.fallbackPollId = window.setInterval(() => {
-			if (activeDocument.visibilityState !== "visible") return;
+			if (this.host.connection.disposed || activeDocument.visibilityState !== "visible") return;
 			void this.fetchChanges();
 		}, FALLBACK_POLL_MS);
 	}
@@ -967,10 +1035,10 @@ export class SyncEngine {
 
 	startConfigWatcher(): void {
 		this.stopConfigWatcher();
-		if (!this.settings.syncConfigFolder) return;
+		if (this.host.connection.disposed || !this.settings.syncConfigFolder) return;
 		void this.scanConfig(true);
 		this.configPollId = window.setInterval(() => {
-			if (activeDocument.visibilityState !== "visible") return;
+			if (this.host.connection.disposed || activeDocument.visibilityState !== "visible") return;
 			void this.scanConfig(false).catch((err) => console.warn("Supabase jump: config scan failed", err));
 		}, CONFIG_POLL_MS);
 	}
@@ -983,12 +1051,15 @@ export class SyncEngine {
 	}
 
 	private async scanConfig(warm: boolean): Promise<void> {
+		const run = this.runId;
 		const paths = (await this.listAdapterFiles(this.vault.configDir)).filter((p) => !this.shouldSkip(p));
+		if (this.cancelled(run)) return;
 		const seen = new Set<string>();
 		for (const p of paths) {
+			if (this.cancelled(run)) return;
 			seen.add(p);
 			const stat = await this.statLocal(p);
-			if (!stat) continue;
+			if (this.cancelled(run) || !stat) continue;
 			const prev = this.configMtimes.get(p);
 			this.configMtimes.set(p, stat.mtime);
 			if (warm) continue;
@@ -997,7 +1068,7 @@ export class SyncEngine {
 				if (!entry || entry.lm !== stat.mtime || entry.ls !== stat.size) this.enqueue(p, { type: "push" });
 			}
 		}
-		if (warm) return;
+		if (warm || this.cancelled(run)) return;
 		for (const p of [...this.configMtimes.keys()]) {
 			if (!seen.has(p)) {
 				this.configMtimes.delete(p);
@@ -1009,9 +1080,9 @@ export class SyncEngine {
 	startAutoSync(): void {
 		this.stopAutoSync();
 		const minutes = this.settings.syncIntervalMinutes;
-		if (minutes <= 0) return;
+		if (this.host.connection.disposed || minutes <= 0) return;
 		this.autoSyncId = window.setInterval(() => {
-			if (activeDocument.visibilityState !== "visible") return;
+			if (this.host.connection.disposed || activeDocument.visibilityState !== "visible") return;
 			void this.fullSync({ silent: true });
 		}, minutes * 60 * 1000);
 	}
@@ -1052,6 +1123,7 @@ export class SyncEngine {
 	}
 
 	private enqueue(path: string, op: Op): void {
+		if (this.host.connection.disposed) return;
 		if (op.type === "rename") {
 			if (this.shouldSkip(path)) {
 				if (!this.shouldSkip(op.from)) this.enqueue(op.from, { type: "delete" });
@@ -1081,13 +1153,13 @@ export class SyncEngine {
 	}
 
 	scheduleFlush(delay: number): void {
-		if (this.queue.size === 0) return;
+		if (this.host.connection.disposed || this.queue.size === 0) return;
 		if (this.flushTimer !== null) window.clearTimeout(this.flushTimer);
 		const waited = Date.now() - this.firstQueuedAt;
 		const wait = waited >= FLUSH_MAX_WAIT_MS ? 0 : delay;
 		this.flushTimer = window.setTimeout(() => {
 			this.flushTimer = null;
-			void this.flushQueue();
+			if (!this.host.connection.disposed) void this.flushQueue();
 		}, wait);
 	}
 
@@ -1095,6 +1167,7 @@ export class SyncEngine {
 		if (this.flushing || this.queue.size === 0) return;
 		if (!this.host.connection.ready || !this.settings.vaultId) return;
 
+		const run = this.runId;
 		this.flushing = true;
 		this.host.onActivity();
 		const items = [...this.queue.entries()];
@@ -1103,8 +1176,12 @@ export class SyncEngine {
 
 		try {
 			await this.checkSchema();
+			if (this.cancelled(run)) {
+				for (const [path, op] of items) this.requeue(path, op);
+				return;
+			}
 			await runPool(items, CONCURRENCY, async ([path, op]) => {
-				if (offline) {
+				if (offline || this.cancelled(run)) {
 					this.requeue(path, op);
 					return;
 				}
@@ -1114,6 +1191,10 @@ export class SyncEngine {
 						if (this.state.get(path)) await this.deleteRemote(path);
 					} else await this.renameRemote(op.from, path);
 				} catch (err) {
+					if (this.cancelled(run)) {
+						this.requeue(path, op);
+						return;
+					}
 					if (isNetworkError(err)) {
 						offline = true;
 						this.requeue(path, op);
@@ -1123,6 +1204,10 @@ export class SyncEngine {
 				}
 			});
 		} catch (err) {
+			if (this.cancelled(run)) {
+				for (const [path, op] of items) this.requeue(path, op);
+				return;
+			}
 			if (isNetworkError(err)) {
 				offline = true;
 				for (const [path, op] of items) this.requeue(path, op);
@@ -1130,9 +1215,13 @@ export class SyncEngine {
 				this.handleError("Upload", err, true);
 			}
 		} finally {
-			this.flushing = false;
-			this.host.onActivity();
+			if (this.runId === run) {
+				this.flushing = false;
+				this.host.onActivity();
+			}
 		}
+
+		if (this.cancelled(run)) return;
 
 		if (offline) {
 			this.host.connection.markOffline();
@@ -1148,10 +1237,10 @@ export class SyncEngine {
 	}
 
 	private scheduleRetry(): void {
-		if (this.retryTimer !== null) return;
+		if (this.host.connection.disposed || this.retryTimer !== null) return;
 		this.retryTimer = window.setTimeout(() => {
 			this.retryTimer = null;
-			if (this.host.connection.ready) void this.flushQueue();
+			if (!this.host.connection.disposed && this.host.connection.ready) void this.flushQueue();
 		}, this.retryDelay);
 		this.retryDelay = Math.min(this.retryDelay * 2, 60000);
 	}
@@ -1215,6 +1304,7 @@ export class SyncEngine {
 	}
 
 	stop(): void {
+		this.runId++;
 		this.stopRealtime();
 		this.stopConfigWatcher();
 		this.stopAutoSync();
@@ -1226,6 +1316,10 @@ export class SyncEngine {
 			window.clearTimeout(this.retryTimer);
 			this.retryTimer = null;
 		}
+		this.fullSyncPromise = null;
+		this.fetchPromise = null;
+		this.running = 0;
+		this.flushing = false;
 		this.schemaChecked = false;
 		void this.state.flush();
 	}
