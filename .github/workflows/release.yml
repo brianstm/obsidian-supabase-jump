@@ -21,6 +21,23 @@ jobs:
           node-version: "20.x"
           cache: "npm"
 
+      - name: Check versions match the tag
+        run: |
+          tag="${GITHUB_REF#refs/tags/}"
+          manifest=$(node -p "require('./manifest.json').version")
+          pkg=$(node -p "require('./package.json').version")
+          listed=$(node -p "require('./versions.json')['$tag'] || ''")
+          if [ "$tag" != "$manifest" ] || [ "$tag" != "$pkg" ] || [ -z "$listed" ]; then
+            echo "Tag $tag, manifest.json $manifest, package.json $pkg, versions.json '${listed}'. Bump everything before tagging."
+            exit 1
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "A release for $tag already exists. Delete it (and any leftover draft) before pushing the tag again."
+            exit 1
+          fi
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Build plugin
         run: |
           npm ci

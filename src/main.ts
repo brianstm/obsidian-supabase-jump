@@ -17,6 +17,8 @@ import { DeletedFilesModal, HistoryModal } from "./history";
 import { SETUP_SQL } from "./schema";
 import { errorMessage, randomId } from "./utils";
 
+const DEVICE_ID_KEY = "supabase-jump-device-id";
+
 export default class SupaBaseJumpPlugin extends Plugin {
 	settings: SupaBaseJumpSettings = { ...DEFAULT_SETTINGS };
 	connection!: Connection;
@@ -112,10 +114,16 @@ export default class SupaBaseJumpPlugin extends Plugin {
 		Object.assign(this.settings, DEFAULT_SETTINGS, raw);
 		let changed = false;
 
-		if (!this.settings.deviceId) {
+		// The device id lives in local storage, not data.json, so copying the
+		// plugin folder to another device can't make two devices share one.
+		const storedId: unknown = this.app.loadLocalStorage(DEVICE_ID_KEY);
+		if (typeof storedId === "string" && storedId) {
+			this.settings.deviceId = storedId;
+		} else {
 			this.settings.deviceId = randomId(16);
-			changed = true;
+			this.app.saveLocalStorage(DEVICE_ID_KEY, this.settings.deviceId);
 		}
+		if (raw.deviceId) changed = true;
 		if (!this.settings.deviceName) {
 			this.settings.deviceName = defaultDeviceName();
 			changed = true;
@@ -148,7 +156,9 @@ export default class SupaBaseJumpPlugin extends Plugin {
 	}
 
 	async saveSettings(): Promise<void> {
-		await this.saveData(this.settings);
+		const data: Partial<SupaBaseJumpSettings> = { ...this.settings };
+		delete data.deviceId;
+		await this.saveData(data);
 	}
 
 	getPassword(): string {

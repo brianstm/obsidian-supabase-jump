@@ -5,6 +5,20 @@ All notable changes to SupaBase Jump will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.2] - 2026-12-04
+
+### Fixed
+
+- The 1.2.1 release on GitHub was built from the wrong commit and was really 1.2.0 code with a 1.2.0 manifest. This release is built from the right code, and the release workflow now refuses to build when the tag and version numbers don't match
+- Deletes that came in one by one from another device (through Realtime or a quick check) skipped the mass delete check, so a bad sync on one device could remove files on another even after a notice said deletes were skipped. Every delete now goes through the same check
+- Each device now keeps its own sync index and device ID. Before, if iCloud, Syncthing or another tool copied the plugin folder between devices, one device could use another device's index and think thousands of files had been deleted
+
+### Changed
+
+- When a sync wants to delete a lot of files at once, you now get a window listing them with two choices: delete them, or keep them and restore them on every device. Nothing is deleted until you pick
+- A file that was deleted on another device but that this device never synced is now kept and uploaded instead of being removed
+- Sudden bursts of deletes from other devices are paused after 20 in a minute and checked by a full sync first
+
 ## [1.2.1] - 2026-12-02
 
 ### Fixed

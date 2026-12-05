@@ -12,6 +12,7 @@ export interface FileEntry {
 interface StateFile {
 	version: 1;
 	vaultId: string;
+	deviceId?: string;
 	cursor: string;
 	files: Record<string, FileEntry>;
 }
@@ -21,23 +22,41 @@ const SAVE_DELAY_MS = 1500;
 export class SyncState {
 	private files = new Map<string, FileEntry>();
 	private vaultId = "";
+	private deviceId = "";
+	private filePath = "";
 	cursor = "";
+	migrated = false;
 	private saveTimer: number | null = null;
 	private dirty = false;
 
 	constructor(
 		private adapter: DataAdapter,
-		private filePath: string,
+		private dir: string,
 	) {}
 
-	async load(vaultId: string): Promise<void> {
+	// Each device keeps its own file. If the plugin folder gets copied between
+	// devices by iCloud or another sync tool, a device never picks up an index
+	// that describes someone else's files.
+	async load(vaultId: string, deviceId: string): Promise<void> {
+		await this.flush();
 		this.files.clear();
 		this.cursor = "";
+		this.migrated = false;
 		this.vaultId = vaultId;
+		this.deviceId = deviceId;
+		this.filePath = `${this.dir}/sync-state-${deviceId}.json`;
+		const legacyPath = `${this.dir}/sync-state.json`;
 		try {
-			if (!(await this.adapter.exists(this.filePath))) return;
-			const parsed = JSON.parse(await this.adapter.read(this.filePath)) as Partial<StateFile>;
-			if (parsed.version !== 1 || parsed.vaultId !== vaultId) return;
+			let parsed = await this.read(this.filePath);
+			if (!parsed) {
+				parsed = await this.read(legacyPath);
+				if (parsed) {
+					this.migrated = true;
+					this.dirty = true;
+				}
+			}
+			if (!parsed || parsed.version !== 1 || parsed.vaultId !== vaultId) return;
+			if (parsed.deviceId && parsed.deviceId !== deviceId) return;
 			this.cursor = parsed.cursor ?? "";
 			for (const [path, entry] of Object.entries(parsed.files ?? {})) {
 				this.files.set(path, entry);
@@ -45,6 +64,15 @@ export class SyncState {
 		} catch (err) {
 			console.warn("Supabase jump: could not read sync state, starting fresh", err);
 		}
+		if (this.migrated) {
+			await this.flush();
+			await this.adapter.remove(legacyPath).catch(() => {});
+		}
+	}
+
+	private async read(path: string): Promise<Partial<StateFile> | null> {
+		if (!(await this.adapter.exists(path))) return null;
+		return JSON.parse(await this.adapter.read(path)) as Partial<StateFile>;
 	}
 
 	get size(): number {
@@ -95,11 +123,12 @@ export class SyncState {
 			window.clearTimeout(this.saveTimer);
 			this.saveTimer = null;
 		}
-		if (!this.dirty || !this.vaultId) return;
+		if (!this.dirty || !this.vaultId || !this.filePath) return;
 		this.dirty = false;
 		const data: StateFile = {
 			version: 1,
 			vaultId: this.vaultId,
+			deviceId: this.deviceId,
 			cursor: this.cursor,
 			files: Object.fromEntries(this.files),
 		};

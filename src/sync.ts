@@ -10,6 +10,7 @@ import {
 import { parseFrontmatter } from "./frontmatter";
 import { DB_TABLE, STORAGE_BUCKET } from "./schema";
 import { FileEntry, SyncState } from "./sync-state";
+import { DeleteReviewModal } from "./delete-review";
 import { Connection, isNetworkError } from "./supabase";
 import {
 	conflictPath,
@@ -71,6 +72,15 @@ const CONFIG_POLL_MS = 5000;
 const FALLBACK_POLL_MS = 20000;
 const CURSOR_SLACK_MS = 2 * 60 * 1000;
 const CONCURRENCY = 4;
+const MASS_DELETE_MIN = 25;
+const MASS_DELETE_SHARE = 0.1;
+const DELETE_BURST_LIMIT = 20;
+const DELETE_BURST_WINDOW_MS = 60000;
+const HELD_DELETE_RECHECK_MS = 5000;
+
+function isDelete(d: Decision): boolean {
+	return d === "delete-local" || d === "delete-remote";
+}
 
 function encodedIdLength(id: string): number {
 	const val = /[,()]/.test(id) ? `"${id}"` : id;
@@ -127,8 +137,7 @@ export function decide(input: {
 	}
 
 	if (remoteDeleted) {
-		if (hasEntry) return localChanged ? "push" : "delete-local";
-		return input.localMtime > input.remoteUpdatedAt ? "push" : "delete-local";
+		return hasEntry && !localChanged ? "delete-local" : "push";
 	}
 
 	if (!hasEntry) return "compare";
@@ -166,12 +175,17 @@ export class SyncEngine {
 	private warnedLegacy = false;
 	private tooLargeWarned = new Set<string>();
 	private errorNoticeAt = 0;
-	private allowMassDelete = false;
+	private deleteTimes: number[] = [];
+	private deletesHeld = false;
+	private heldTimer: number | null = null;
+	private reviewOpen = false;
+	private reviewDismissed = false;
+	private deleteChoice: { paths: Set<string>; keep: boolean } | null = null;
 
 	constructor(private host: SyncHost) {
 		this.state = new SyncState(
 			host.app.vault.adapter,
-			normalizePath(`${host.pluginDir}/sync-state.json`),
+			normalizePath(host.pluginDir),
 		);
 	}
 
@@ -222,7 +236,76 @@ export class SyncEngine {
 	}
 
 	async loadState(): Promise<void> {
-		await this.state.load(this.settings.vaultId);
+		await this.state.load(this.settings.vaultId, this.settings.deviceId);
+		if (!this.state.migrated) return;
+		// The old shared index might have come from another device. Forget
+		// files that aren't here so they get pulled again instead of deleted.
+		for (const path of this.state.paths()) {
+			if (!(await this.vault.adapter.exists(path))) this.state.delete(path);
+		}
+		await this.state.flush();
+	}
+
+	private isMassDelete(count: number): boolean {
+		return count >= MASS_DELETE_MIN && count > Math.max(this.state.size, 1) * MASS_DELETE_SHARE;
+	}
+
+	// Deletes coming in one by one (realtime, quick checks) go through here.
+	// A sudden burst is held back and handed to a full sync, which can look
+	// at the whole picture and ask before removing lots of files.
+	private takeDeleteSlot(): boolean {
+		if (this.deletesHeld || this.reviewOpen) {
+			this.holdDeletes();
+			return false;
+		}
+		const now = Date.now();
+		this.deleteTimes = this.deleteTimes.filter((t) => now - t < DELETE_BURST_WINDOW_MS);
+		if (this.deleteTimes.length >= DELETE_BURST_LIMIT) {
+			this.holdDeletes();
+			return false;
+		}
+		this.deleteTimes.push(now);
+		return true;
+	}
+
+	private holdDeletes(): void {
+		this.deletesHeld = true;
+		if (this.reviewOpen || this.host.connection.disposed) return;
+		if (this.heldTimer !== null) window.clearTimeout(this.heldTimer);
+		this.heldTimer = window.setTimeout(() => {
+			this.heldTimer = null;
+			if (this.host.connection.disposed) return;
+			void this.fullSync({ silent: true }).finally(() => {
+				if (this.heldTimer !== null) return;
+				this.deletesHeld = false;
+				this.deleteTimes = [];
+			});
+		}, HELD_DELETE_RECHECK_MS);
+	}
+
+	private openDeleteReview(items: { path: string; decision: Decision }[]): void {
+		if (this.reviewOpen || this.host.connection.disposed) return;
+		this.reviewOpen = true;
+		const paths = items.map((i) => i.path);
+		new DeleteReviewModal(this.host.app, {
+			localCount: items.filter((i) => i.decision === "delete-local").length,
+			remoteCount: items.filter((i) => i.decision === "delete-remote").length,
+			paths,
+			onChoose: (choice) => {
+				this.reviewOpen = false;
+				this.deletesHeld = false;
+				this.deleteTimes = [];
+				if (this.host.connection.disposed) return;
+				if (choice === null) {
+					this.reviewDismissed = true;
+					new Notice("Supabase jump: nothing was deleted. Run sync now when you want to decide.", 8000);
+					return;
+				}
+				this.reviewDismissed = false;
+				this.deleteChoice = { paths: new Set(paths), keep: choice === "keep" };
+				void this.fullSync({ silent: false });
+			},
+		}).open();
 	}
 
 	shouldSkip(path: string): boolean {
@@ -232,7 +315,8 @@ export class SyncEngine {
 		if (inConfig) {
 			if (!this.settings.syncConfigFolder) return true;
 			const ownDir = this.host.pluginDir;
-			if (path === `${ownDir}/data.json` || path === `${ownDir}/sync-state.json`) return true;
+			if (path === `${ownDir}/data.json`) return true;
+			if (path.startsWith(`${ownDir}/sync-state`) && path.endsWith(".json")) return true;
 			if (!this.settings.syncWorkspace && /\/workspace(-mobile)?\.json$/.test(path)) return true;
 			if (path.startsWith(`${configDir}/.trash/`)) return true;
 		}
@@ -629,6 +713,7 @@ export class SyncEngine {
 			hasEntry: entry !== undefined,
 		});
 
+		if (isDelete(decision) && !this.takeDeleteSlot()) return;
 		await this.execute(decision, path, row, stat, opts);
 	}
 
@@ -808,19 +893,25 @@ export class SyncEngine {
 			}
 			if (this.cancelled(run)) return;
 
-			const removals = plan.filter((p) => p.decision === "delete-remote" || p.decision === "delete-local").length;
-			const approved = this.allowMassDelete && !silent;
-			let skippedMassDelete = false;
-			if (removals > 50 && removals > this.state.size * 0.3 && !approved) {
-				new Notice(
-					`Supabase jump: this sync wanted to delete ${removals} files, which looks wrong. Deletes were skipped this time. If you really removed that many files, run sync again from the command palette.`,
-					15000,
-				);
-				for (let i = plan.length - 1; i >= 0; i--) {
-					const d = plan[i]?.decision;
-					if (d === "delete-remote" || d === "delete-local") plan.splice(i, 1);
+			const choice = this.deleteChoice;
+			this.deleteChoice = null;
+			const unapproved: { path: string; decision: Decision }[] = [];
+			for (const item of plan) {
+				if (!isDelete(item.decision)) continue;
+				if (choice?.paths.has(item.path)) {
+					if (choice.keep) item.decision = item.decision === "delete-local" ? "push" : "pull";
+					continue;
 				}
-				skippedMassDelete = true;
+				unapproved.push({ path: item.path, decision: item.decision });
+			}
+			let held: { path: string; decision: Decision }[] = [];
+			if (this.isMassDelete(unapproved.length)) {
+				held = unapproved;
+				const skip = new Set(held.map((h) => h.path));
+				for (let i = plan.length - 1; i >= 0; i--) {
+					const item = plan[i];
+					if (item && isDelete(item.decision) && skip.has(item.path)) plan.splice(i, 1);
+				}
 			}
 
 			const contentRows = plan
@@ -842,13 +933,14 @@ export class SyncEngine {
 			});
 			if (this.cancelled(run)) return;
 
-			this.allowMassDelete = skippedMassDelete;
 			this.state.setCursor(newest);
 			await this.state.flush();
 			this.settings.lastSyncTime = Date.now();
 			await this.host.saveSettings();
 
-			if (!silent) {
+			if (held.length > 0) {
+				if (!silent || !this.reviewDismissed) this.openDeleteReview(held);
+			} else if (!silent) {
 				const n = errors.length;
 				new Notice(n > 0 ? `Supabase jump: sync done, ${n} file${n > 1 ? "s" : ""} had problems (see console)` : "Supabase jump: everything is in sync");
 			}
@@ -894,7 +986,7 @@ export class SyncEngine {
 				return this.state.get(r.path)?.ru !== r.updated_at;
 			});
 			const deletes = relevant.filter((r) => r.deleted && this.state.get(r.path)).length;
-			if (deletes > 50 && deletes > this.state.size * 0.3) {
+			if (this.isMassDelete(deletes) || deletes >= DELETE_BURST_LIMIT) {
 				await this.fullSync({ silent });
 				return;
 			}
@@ -1170,9 +1262,13 @@ export class SyncEngine {
 		const run = this.runId;
 		this.flushing = true;
 		this.host.onActivity();
-		const items = [...this.queue.entries()];
+		let items = [...this.queue.entries()];
 		this.queue.clear();
 		let offline = false;
+
+		const deletes = items.filter(([path, op]) => op.type === "delete" && this.state.get(path)).length;
+		const reviewDeletes = this.isMassDelete(deletes) || this.reviewOpen;
+		if (reviewDeletes) items = items.filter(([, op]) => op.type !== "delete");
 
 		try {
 			await this.checkSchema();
@@ -1230,6 +1326,7 @@ export class SyncEngine {
 			this.retryDelay = 2000;
 			if (this.queue.size > 0) this.scheduleFlush(FLUSH_DELAY_MS);
 		}
+		if (reviewDeletes) this.holdDeletes();
 	}
 
 	private requeue(path: string, op: Op): void {
@@ -1316,6 +1413,12 @@ export class SyncEngine {
 			window.clearTimeout(this.retryTimer);
 			this.retryTimer = null;
 		}
+		if (this.heldTimer !== null) {
+			window.clearTimeout(this.heldTimer);
+			this.heldTimer = null;
+		}
+		this.deletesHeld = false;
+		this.deleteTimes = [];
 		this.fullSyncPromise = null;
 		this.fetchPromise = null;
 		this.running = 0;

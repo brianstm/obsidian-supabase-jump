@@ -190,6 +190,8 @@ group by tag order by count desc;
 3. Make sure the file isn't inside a skipped folder or bigger than the size limit.
 4. Run **Sync now** and check the developer console (Ctrl+Shift+I or Cmd+Option+I) for errors.
 
+**A window says lots of files are about to be deleted.** The plugin found many deletes at once and stopped to ask. If you meant to delete them, pick **Delete them**. If not, pick **Keep my files** and they'll be restored on every device. This can happen if another sync tool (iCloud, Syncthing, Remotely Save) is also syncing the same vault, so it's best to use only one.
+
 **Live editing isn't working.** Both devices need to be connected and have the same note open. If you set up your database before version 1.2.0, run the setup again so private live channels are allowed.
 
 ## Privacy and security
@@ -221,6 +223,7 @@ src/
 ├── sync-state.ts     per-device sync index
 ├── schema.ts         database setup SQL
 ├── history.ts        version history and restore screens
+├── delete-review.ts  asks before deleting lots of files
 ├── status.ts         status bar
 ├── frontmatter.ts    frontmatter parser
 └── live/             live editing (Yjs, cursors, presence)
