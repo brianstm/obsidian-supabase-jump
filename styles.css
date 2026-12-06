@@ -69,27 +69,49 @@
 	right: 14px;
 	z-index: 10;
 	display: flex;
+	flex-wrap: wrap;
+	justify-content: flex-end;
 	gap: 4px;
+	max-width: min(60%, 360px);
 	pointer-events: auto;
 }
 
-.sbj-presence-avatar {
-	width: 22px;
-	height: 22px;
-	border-radius: 50%;
-	background: var(--sbj-peer-color);
-	color: #fff;
-	font-size: 11px;
-	font-weight: 600;
+.sbj-presence-badge {
 	display: flex;
 	align-items: center;
-	justify-content: center;
-	box-shadow: 0 0 0 2px var(--background-primary);
+	gap: 5px;
+	max-width: 140px;
+	padding: 2px 8px 2px 6px;
+	border-radius: 999px;
+	background: var(--background-secondary);
+	border: 1px solid color-mix(in srgb, var(--sbj-peer-color) 60%, transparent);
+	font-size: var(--font-ui-smaller);
+	color: var(--text-normal);
+	line-height: 1.4;
+}
+
+.sbj-presence-dot {
+	flex: none;
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	background: var(--sbj-peer-color);
+}
+
+.sbj-presence-name {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 
 .is-mobile .sbj-presence {
 	top: 4px;
-	right: 8px;
+	right: calc(12px + env(safe-area-inset-right, 0px));
+	max-width: 70%;
+}
+
+.is-mobile .sbj-presence-badge {
+	max-width: 110px;
 }
 
 .sbj-muted {

@@ -38,7 +38,7 @@ export const DEFAULT_SETTINGS: SupaBaseJumpSettings = {
 	deviceId: "",
 	deviceName: "",
 	syncOnStartup: true,
-	syncConfigFolder: true,
+	syncConfigFolder: false,
 	syncWorkspace: false,
 	syncIntervalMinutes: 5,
 	maxFileSizeMB: 50,

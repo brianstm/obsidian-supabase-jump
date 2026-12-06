@@ -331,9 +331,12 @@ export class LiveBinding {
 			const id = peer.deviceId || peer.key;
 			if (seen.has(id)) continue;
 			seen.add(id);
-			const dot = el.createDiv({ cls: "sbj-presence-avatar", text: (peer.name || "?").slice(0, 1).toUpperCase() });
-			dot.setCssProps({ "--sbj-peer-color": peer.color });
-			setTooltip(dot, `${peer.name} is here`, { placement: "bottom" });
+			const name = peer.name || "Another device";
+			const badge = el.createDiv({ cls: "sbj-presence-badge" });
+			badge.createSpan({ cls: "sbj-presence-dot" });
+			badge.createSpan({ cls: "sbj-presence-name", text: name });
+			badge.setCssProps({ "--sbj-peer-color": peer.color });
+			setTooltip(badge, `${name} has this note open`, { placement: "bottom" });
 		}
 	}
 

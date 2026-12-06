@@ -42,7 +42,7 @@ Sync your Obsidian vault with your own Supabase project. Edit the same note on t
 - **Version history.** Every note keeps up to 50 older versions in your database. Open the history, preview an old version, and restore it with one click.
 - **Restore deleted notes.** Bring back notes you deleted on any device.
 - **Attachments.** Images, PDFs and other files go to Supabase Storage. Renaming a big file just moves it instead of uploading it again.
-- **Settings sync.** Your themes, snippets, hotkeys and plugins can follow you to every device, and you can choose which ones stay different on mobile and desktop.
+- **Settings sync.** Turn it on and your themes, snippets, hotkeys and plugins follow you to every device. You can choose which ones stay different on mobile and desktop.
 - **Queryable notes.** Frontmatter and tags are stored in their own columns so you can query your notes with SQL.
 - **Your data, your project.** Everything lives in your own Supabase project, protected by row level security.
 - **Self-host friendly.** Run Supabase on your own server, Mac, Windows PC, Raspberry Pi or NAS. See the [self-hosting guide](SELF_HOSTING.md).
@@ -65,7 +65,7 @@ You can also install it by hand: download `main.js`, `manifest.json` and `styles
 ### 3. Set up your database
 
 1. Create a personal access token at [supabase.com/dashboard/account/tokens](https://supabase.com/dashboard/account/tokens).
-2. In **Settings → SupaBase Jump → Database setup**, add the token and press **Run setup**.
+2. In **Settings → SupaBase Jump → Database setup**, add the token and press **Run setup**. The token is only used for this step and is removed from your device once setup works. Syncing never needs it.
 
 The setup is safe to run again. Do it once after every plugin update that mentions database changes, like this one.
 
@@ -109,9 +109,19 @@ Run **Show version history of this note** from the command palette, or right cli
 - **Reconnect**
 - **Copy database setup SQL**
 
+### Starting fresh
+
+Under **Tools → Reset and clean up** you can:
+
+- **Forget this device's sync index.** The device compares everything with the server again as if it were new. Nothing gets deleted.
+- **Clear deleted files.** Removes the records of deleted files from the server. Handy if you have thousands of them, but you can't restore those notes afterwards.
+- **Start over from this device.** Deletes everything stored on the server for this vault and uploads this device's files again. Turn off the plugin on your other devices first, then turn it back on once this one is done.
+
+**Forget saved password and token** in the Connection section signs you out and removes what the plugin saved in Obsidian's secret storage.
+
 ### Keeping some settings separate per device type
 
-Under **Obsidian settings folder → Keep separate for phone and computer**, pick things like your theme or hotkeys that should stay different on mobile and desktop. Your open tabs and layout are not synced by default, so switching devices won't move your tabs around.
+Syncing the `.obsidian` folder is off by default. Turn on **Obsidian settings folder → Sync settings, themes and plugins** if you want it. Note that it also syncs which plugins are turned on. Then, under **Keep separate for phone and computer**, pick things like your theme or hotkeys that should stay different on mobile and desktop. Your open tabs and layout are not synced by default, so switching devices won't move your tabs around.
 
 ## Self-hosting
 
@@ -224,6 +234,7 @@ src/
 ├── schema.ts         database setup SQL
 ├── history.ts        version history and restore screens
 ├── delete-review.ts  asks before deleting lots of files
+├── confirm.ts        confirm windows for risky actions
 ├── status.ts         status bar
 ├── frontmatter.ts    frontmatter parser
 └── live/             live editing (Yjs, cursors, presence)

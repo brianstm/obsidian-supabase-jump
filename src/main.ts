@@ -16,6 +16,7 @@ import { StatusBar, StatusInfo } from "./status";
 import { DeletedFilesModal, HistoryModal } from "./history";
 import { SETUP_SQL } from "./schema";
 import { errorMessage, randomId } from "./utils";
+import { confirmAction } from "./confirm";
 
 const DEVICE_ID_KEY = "supabase-jump-device-id";
 
@@ -169,6 +170,96 @@ export default class SupaBaseJumpPlugin extends Plugin {
 	getAccessToken(): string {
 		const id = this.settings.accessTokenSecret;
 		return id ? (this.app.secretStorage.getSecret(id) ?? "") : "";
+	}
+
+	get isSetUp(): boolean {
+		return this.connection.ready && this.settings.vaultId !== "" && this.settings.lastSyncTime > 0;
+	}
+
+	async forgetSecrets(): Promise<void> {
+		const ok = await confirmAction(this.app, {
+			title: "Forget saved password and token",
+			body: [
+				"This removes the password and access token saved for this plugin on this device and signs you out.",
+				"Your notes and the data on the server are not touched. You'll need to enter the password again to sync.",
+			],
+			confirmText: "Forget them",
+			destructive: true,
+		});
+		if (!ok) return;
+		await this.signOut();
+		this.clearSecret("passwordSecret", PASSWORD_SECRET_ID);
+		this.clearSecret("accessTokenSecret", ACCESS_TOKEN_SECRET_ID);
+		await this.saveSettings();
+		this.settingTab?.refresh();
+	}
+
+	private clearSecret(key: "passwordSecret" | "accessTokenSecret", ownId: string): void {
+		// Only wipe the value if we created it. A secret the user picked from
+		// their own list might be used elsewhere, so just unlink that one.
+		if (this.settings[key] === ownId) this.app.secretStorage.setSecret(ownId, "");
+		this.settings[key] = "";
+	}
+
+	async forgetLocalState(): Promise<void> {
+		const ok = await confirmAction(this.app, {
+			title: "Forget this device's sync index",
+			body: [
+				"The plugin forgets what it last synced on this device, then compares every file with the server again.",
+				"Nothing is deleted. Files that differ are kept, and anything missing on either side is copied over.",
+			],
+			confirmText: "Forget and sync",
+		});
+		if (!ok) return;
+		await this.sync.forgetState();
+		new Notice("Supabase jump: sync index cleared");
+		if (this.connection.ready) await this.sync.fullSync();
+	}
+
+	async clearDeletedOnServer(): Promise<void> {
+		const ok = await confirmAction(this.app, {
+			title: "Clear deleted files from the server",
+			body: [
+				`This removes the records of deleted files for the vault "${this.settings.vaultId}", along with their old versions.`,
+				"Files that exist on your devices are not touched. You won't be able to restore these deleted notes afterwards.",
+			],
+			confirmText: "Clear them",
+			destructive: true,
+		});
+		if (!ok) return;
+		try {
+			const n = await this.sync.purgeDeleted();
+			new Notice(`Supabase jump: cleared ${n} deleted file${n === 1 ? "" : "s"} from the server`);
+		} catch (err) {
+			new Notice(`Supabase jump: could not clear deleted files. ${errorMessage(err)}`, 10000);
+		}
+	}
+
+	async startOver(): Promise<void> {
+		const vaultId = this.settings.vaultId;
+		const ok = await confirmAction(this.app, {
+			title: "Start over from this device",
+			body: [
+				`This deletes everything stored on the server for the vault "${vaultId}": notes, attachments and version history. Then this device uploads its files again.`,
+				"Files on this device stay as they are. Turn off the plugin on your other devices first, and turn it back on once this device is done.",
+			],
+			confirmText: "Delete and start over",
+			destructive: true,
+			typeToConfirm: vaultId,
+		});
+		if (!ok) return;
+		const wasRunning = this.servicesRunning;
+		this.stopServices();
+		try {
+			const n = await this.sync.wipeVault();
+			new Notice(`Supabase jump: removed ${n} files from the server. Uploading this device's files now.`, 8000);
+		} catch (err) {
+			new Notice(`Supabase jump: could not clear the server. ${errorMessage(err)}`, 10000);
+		}
+		if (wasRunning && !this.unloaded) {
+			this.startServices();
+			void this.sync.fullSync();
+		}
 	}
 
 	async onSettingChanged(key: string): Promise<void> {
@@ -506,5 +597,7 @@ export default class SupaBaseJumpPlugin extends Plugin {
 			throw new Error(msg);
 		}
 		this.sync.resetSchemaCheck();
+		this.clearSecret("accessTokenSecret", ACCESS_TOKEN_SECRET_ID);
+		await this.saveSettings();
 	}
 }

@@ -5,6 +5,22 @@ All notable changes to SupaBase Jump will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.3] - 2026-12-06
+
+### Added
+
+- **Reset and clean up** page in settings: forget this device's sync index, clear deleted files from the server, or start over from this device (deletes everything stored for the vault and uploads again, after you type the vault ID)
+- **Forget saved password and token** button that signs out and removes what the plugin saved in secret storage
+
+### Changed
+
+- Syncing the Obsidian settings folder is now off by default for new setups. Existing setups keep their choice
+- Database setup moves into Tools once everything is connected and synced, so it isn't sitting at the top of settings
+- The vault ID is locked after setup. Changing it or generating a new one asks first
+- The access token is removed from the device right after a successful one-click setup, since syncing never uses it
+- The badges for other devices in a note now show the device name instead of one letter, and no longer get cut off on iPhone
+- When rows are removed from the server for good, other devices just forget them and never delete their own files
+
 ## [1.2.2] - 2026-12-04
 
 ### Fixed

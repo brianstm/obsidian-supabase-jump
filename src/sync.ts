@@ -8,7 +8,7 @@ import {
 	isSystemFile,
 } from "./settings";
 import { parseFrontmatter } from "./frontmatter";
-import { DB_TABLE, STORAGE_BUCKET } from "./schema";
+import { DB_TABLE, STORAGE_BUCKET, VERSIONS_TABLE } from "./schema";
 import { FileEntry, SyncState } from "./sync-state";
 import { DeleteReviewModal } from "./delete-review";
 import { Connection, isNetworkError } from "./supabase";
@@ -1047,16 +1047,11 @@ export class SyncEngine {
 					const run = this.runId;
 					const row = payload.eventType === "DELETE" ? null : (payload.new);
 					if (!row) {
+						// Rows are only removed for good when someone clears the server.
+						// That should never delete files here, so just forget the row.
 						const oldId = (payload.old as Partial<VaultFileRow>).id;
 						const path = oldId ? pathFromRowId(vaultId, oldId) : null;
-						if (path && this.state.get(path)) {
-							void this.applyRow(
-								{ id: oldId ?? "", path, deleted: true, updated_at: new Date().toISOString(), is_binary: isBinary(path), storage_path: null, platform: "all", mtime: 0, size: 0, user_id: "", vault_id: vaultId },
-								{ allowPush: false },
-							).catch((err) => {
-								if (!this.cancelled(run)) console.error("Supabase jump: realtime delete failed", err);
-							});
-						}
+						if (path) this.state.delete(path);
 						return;
 					}
 					if (row.updated_at > this.state.cursor) this.state.setCursor(row.updated_at);
@@ -1374,6 +1369,72 @@ export class SyncEngine {
 			user_id: this.userId,
 		});
 		if (error) throw error;
+	}
+
+	async forgetState(): Promise<void> {
+		this.state.reset();
+		await this.state.flush();
+	}
+
+	async purgeDeleted(): Promise<number> {
+		const { data, error } = await this.client
+			.from(DB_TABLE)
+			.delete()
+			.eq("vault_id", this.settings.vaultId)
+			.eq("deleted", true)
+			.select("id");
+		if (error) throw new Error(error.message);
+		const ids = ((data ?? []) as { id: string }[]).map((r) => r.id);
+		await this.deleteVersions(ids);
+		return ids.length;
+	}
+
+	async wipeVault(): Promise<number> {
+		const vaultId = this.settings.vaultId;
+		const keys: string[] = [];
+		for (let from = 0; ; from += PAGE_SIZE) {
+			const { data, error } = await this.client
+				.from(DB_TABLE)
+				.select("storage_path")
+				.eq("vault_id", vaultId)
+				.not("storage_path", "is", null)
+				.order("id")
+				.range(from, from + PAGE_SIZE - 1);
+			if (error) throw new Error(error.message);
+			const page = (data ?? []) as { storage_path: string | null }[];
+			for (const r of page) if (r.storage_path) keys.push(r.storage_path);
+			if (page.length < PAGE_SIZE) break;
+		}
+		for (let i = 0; i < keys.length; i += 100) {
+			const { error } = await this.client.storage.from(STORAGE_BUCKET).remove(keys.slice(i, i + 100));
+			if (error) console.warn("Supabase jump: could not remove some attachments", error.message);
+		}
+		const versions = await this.client.from(VERSIONS_TABLE).delete().eq("vault_id", vaultId);
+		if (versions.error && !this.legacySchema) throw new Error(versions.error.message);
+		const { data, error } = await this.client.from(DB_TABLE).delete().eq("vault_id", vaultId).select("id");
+		if (error) throw new Error(error.message);
+		await this.forgetState();
+		return (data ?? []).length;
+	}
+
+	private async deleteVersions(ids: string[]): Promise<void> {
+		if (this.legacySchema || ids.length === 0) return;
+		let batch: string[] = [];
+		let chars = 0;
+		const run = async () => {
+			if (batch.length === 0) return;
+			const { error } = await this.client.from(VERSIONS_TABLE).delete().in("file_id", batch);
+			if (error) console.warn("Supabase jump: could not remove some old versions", error.message);
+			batch = [];
+			chars = 0;
+		};
+		for (const id of ids) {
+			const n = encodedIdLength(id);
+			if (batch.length > 0 && chars + n > CONTENT_BATCH_URL_CHARS) await run();
+			batch.push(id);
+			chars += n;
+		}
+		await run();
 	}
 
 	async listDeleted(): Promise<{ path: string; updated_at: string; device_name?: string | null }[]> {

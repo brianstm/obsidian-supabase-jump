@@ -1,7 +1,8 @@
-import { App, ButtonComponent, Notice, PluginSettingTab, Setting, SettingDefinitionItem } from "obsidian";
+import { App, ButtonComponent, Notice, PluginSettingTab, Setting, SettingDefinitionItem, SettingGroupItem } from "obsidian";
 import type SupaBaseJumpPlugin from "./main";
 import { WELL_KNOWN_PLATFORM_PATHS, parseList } from "./settings";
 import { errorMessage, randomId, timeAgo } from "./utils";
+import { confirmAction } from "./confirm";
 
 const PLATFORM_PREFIX = "platform:";
 
@@ -126,51 +127,19 @@ export class SupaBaseJumpSettingTab extends PluginSettingTab {
 								);
 						},
 					},
+					{
+						name: "Forget saved password and token",
+						desc: "Remove the password and access token this plugin saved on this device, and sign out.",
+						aliases: ["credentials", "secret", "remove password"],
+						action: () => void plugin.forgetSecrets(),
+					},
 				],
 			},
 			{
 				type: "group",
 				heading: "Database setup",
-				items: [
-					{
-						name: "Personal access token",
-						desc: "Only needed for the one-click setup below. Create one at supabase.com/dashboard/account/tokens. You can delete it afterwards.",
-						aliases: ["pat", "management token"],
-						control: { type: "secret", key: "accessTokenSecret" },
-					},
-					{
-						name: "One-click setup",
-						desc: "Creates the table, the attachments bucket, version history and the security rules. Safe to run again after updating the plugin.",
-						render: (setting) => {
-							setting.addButton((btn) =>
-								btn
-									.setButtonText("Run setup")
-									.setCta()
-									.onClick(async () => {
-										btn.setButtonText("Setting up…").setDisabled(true);
-										try {
-											await plugin.runSetup();
-											new Notice("Supabase jump: database is ready");
-										} catch (err) {
-											new Notice(`Supabase jump: setup failed. ${errorMessage(err)}`, 12000);
-										} finally {
-											btn.setButtonText("Run setup").setDisabled(false);
-										}
-									}),
-							);
-						},
-					},
-					{
-						name: "Set it up by hand",
-						desc: "For self-hosted Supabase, or if you'd rather not create a token. Copy the SQL and run it in the SQL editor of your project.",
-						aliases: ["sql", "self hosted"],
-						render: (setting) => {
-							setting.addButton((btn) =>
-								btn.setButtonText("Copy SQL").onClick(() => void plugin.copySetupSql()),
-							);
-						},
-					},
-				],
+				visible: () => !plugin.isSetUp,
+				items: this.databaseItems(),
 			},
 			{
 				type: "group",
@@ -262,7 +231,7 @@ export class SupaBaseJumpSettingTab extends PluginSettingTab {
 				items: [
 					{
 						name: "Sync settings, themes and plugins",
-						desc: "Keeps your Obsidian setup the same on every device.",
+						desc: "Keeps your Obsidian setup the same on every device, including which plugins are turned on. Off by default because plugin data changes often and every device gets the same plugins.",
 						aliases: ["config", "obsidian folder"],
 						control: { type: "toggle", key: "syncConfigFolder" },
 					},
@@ -323,8 +292,96 @@ export class SupaBaseJumpSettingTab extends PluginSettingTab {
 						disabled: () => !plugin.connection.ready,
 						action: () => void plugin.openDeleted(),
 					},
+					{
+						type: "page",
+						name: "Database setup",
+						desc: "Run the setup again after a plugin update that mentions database changes.",
+						visible: () => plugin.isSetUp,
+						items: [{ type: "group", items: this.databaseItems() }],
+					},
+					{
+						type: "page",
+						name: "Reset and clean up",
+						desc: "Start fresh if something got into a bad state.",
+						aliases: ["reset", "wipe", "clear", "tombstones"],
+						items: [
+							{
+								type: "group",
+								heading: "This device",
+								items: [
+									{
+										name: "Forget this device's sync index",
+										desc: "Compare every file with the server again as if this device was new. Nothing is deleted.",
+										action: () => void plugin.forgetLocalState(),
+									},
+								],
+							},
+							{
+								type: "group",
+								heading: "Server",
+								items: [
+									{
+										name: "Clear deleted files",
+										desc: "Remove the records of deleted files for this vault from the server. You can't restore those notes afterwards.",
+										disabled: () => !plugin.connection.ready,
+										action: () => void plugin.clearDeletedOnServer(),
+									},
+									{
+										name: "Start over from this device",
+										desc: "Delete everything stored on the server for this vault, then upload this device's files again. Turn off the plugin on your other devices first.",
+										disabled: () => !plugin.connection.ready || !s.vaultId,
+										action: () => void plugin.startOver(),
+									},
+								],
+							},
+						],
+					},
 				],
 			},
+		];
+	}
+
+	private databaseItems(): SettingGroupItem[] {
+		const plugin = this.plugin;
+		return [
+					{
+						name: "Personal access token",
+						desc: "Only needed for the one-click setup below. Create one at supabase.com/dashboard/account/tokens. You can delete it afterwards.",
+						aliases: ["pat", "management token"],
+						control: { type: "secret", key: "accessTokenSecret" },
+					},
+					{
+						name: "One-click setup",
+						desc: "Creates the table, the attachments bucket, version history and the security rules. Safe to run again after updating the plugin.",
+						render: (setting) => {
+							setting.addButton((btn) =>
+								btn
+									.setButtonText("Run setup")
+									.setCta()
+									.onClick(async () => {
+										btn.setButtonText("Setting up…").setDisabled(true);
+										try {
+											await plugin.runSetup();
+											new Notice("Supabase jump: database is ready. The access token was removed from this device since syncing doesn't need it.", 8000);
+										} catch (err) {
+											new Notice(`Supabase jump: setup failed. ${errorMessage(err)}`, 12000);
+										} finally {
+											btn.setButtonText("Run setup").setDisabled(false);
+										}
+									}),
+							);
+						},
+					},
+					{
+						name: "Set it up by hand",
+						desc: "For self-hosted Supabase, or if you'd rather not create a token. Copy the SQL and run it in the SQL editor of your project.",
+						aliases: ["sql", "self hosted"],
+						render: (setting) => {
+							setting.addButton((btn) =>
+								btn.setButtonText("Copy SQL").onClick(() => void plugin.copySetupSql()),
+							);
+						},
+					},
 		];
 	}
 
@@ -358,7 +415,9 @@ export class SupaBaseJumpSettingTab extends PluginSettingTab {
 
 	private renderVaultId(setting: Setting): void {
 		const plugin = this.plugin;
+		let locked = plugin.isSetUp;
 		setting.addText((text) => {
+			text.setDisabled(locked);
 			text.setPlaceholder("my-vault")
 				.setValue(plugin.settings.vaultId)
 				.onChange((value) => {
@@ -368,29 +427,41 @@ export class SupaBaseJumpSettingTab extends PluginSettingTab {
 						void this.setControlValue("vaultId", value);
 					}, 1000);
 				});
-			let armed = false;
-			setting.addButton((btn: ButtonComponent) =>
-				btn
-					.setButtonText("Generate")
-					.setTooltip("Make a new random ID")
-					.onClick(async () => {
-						if (plugin.settings.vaultId && !armed) {
-							armed = true;
-							btn.setButtonText("Replace it?");
-							window.setTimeout(() => {
-								armed = false;
-								btn.setButtonText("Generate");
-							}, 4000);
-							return;
-						}
-						armed = false;
-						btn.setButtonText("Generate");
-						const id = randomId(12);
-						text.setValue(id);
-						await this.setControlValue("vaultId", id);
-						new Notice("Supabase jump: new vault ID created");
-					}),
-			);
+			setting.addButton((btn: ButtonComponent) => {
+				const label = () => btn.setButtonText(locked ? "Change" : "Generate");
+				label();
+				btn.setTooltip(locked ? "Point this device at a different vault" : "Make a new random ID").onClick(async () => {
+					if (locked) {
+						const ok = await confirmAction(this.app, {
+							title: "Change the vault ID?",
+							body: [
+								"This device would stop syncing with the files it shares with your other devices and start syncing with a different vault.",
+								"Nothing is deleted, but if you pick a new ID your files get uploaded again under it. Only do this if you know you need to.",
+							],
+							confirmText: "Let me change it",
+							destructive: true,
+						});
+						if (!ok) return;
+						locked = false;
+						text.setDisabled(false);
+						label();
+						return;
+					}
+					if (plugin.settings.vaultId) {
+						const ok = await confirmAction(this.app, {
+							title: "Replace the vault ID?",
+							body: ["A new random ID means this device won't see the files stored under the current one."],
+							confirmText: "Replace it",
+							destructive: true,
+						});
+						if (!ok) return;
+					}
+					const id = randomId(12);
+					text.setValue(id);
+					await this.setControlValue("vaultId", id);
+					new Notice("Supabase jump: new vault ID created");
+				});
+			});
 			setting.addExtraButton((btn) =>
 				btn
 					.setIcon("copy")
