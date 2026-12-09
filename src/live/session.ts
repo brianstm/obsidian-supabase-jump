@@ -64,6 +64,7 @@ export class LiveSession {
 	seenDevices = new Set<string>();
 	cursors = new Map<string, RelCursor>();
 	joined = false;
+	presenceSynced = false;
 
 	private channel: RealtimeChannel | null = null;
 	private everJoined = false;
@@ -208,6 +209,7 @@ export class LiveSession {
 			if (!next.has(key)) this.cursors.delete(key);
 		}
 		this.peers = next;
+		this.presenceSynced = true;
 		this.emit("peers");
 		this.emit("cursors");
 	}

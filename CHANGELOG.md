@@ -5,6 +5,24 @@ All notable changes to SupaBase Jump will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.4] - 2026-12-09
+
+### Fixed
+
+- Live editing could undo the last few words you typed on both devices at once, with no copy kept. This happened when a note was reopened, or a phone came back from the background, while another device still had it open. The newest text is now kept and shared with the other device
+- A slightly old saved copy of a note from a device that is editing it live can no longer overwrite newer typing
+- Opening Obsidian could create conflict copies of a note even though nothing really conflicted, including a copy identical to the note itself. If one version already contains the other, the plugin now just keeps the fuller one. Conflict copies are only made when both sides have changes the other doesn't
+- Changes waiting to upload are sent right away when Obsidian goes to the background, so they don't get stuck on a device that gets closed
+
+### Added
+
+- An automated test suite (`npm test`) with over 200 tests. It checks every combination the sync decisions can see, replays the situations from issues 15 and 16 with two simulated devices, and runs 150 random two-device editing sessions to check that no typed line is ever lost and both devices end up the same
+- Tests run on every push and before every release
+
+- Devices now tell each other which version they run. If another device is on a newer version that syncs differently, this one pauses syncing and asks you to update instead of guessing. Your changes stay queued and upload after the update
+- The device that is ahead gets a one-time heads-up naming the device that needs updating
+- New "Sync paused" state in the status bar and the sync status
+
 ## [1.2.3] - 2026-12-06
 
 ### Added

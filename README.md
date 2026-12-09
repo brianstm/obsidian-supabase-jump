@@ -93,7 +93,7 @@ When a note is open on more than one device, the devices talk to each other dire
 
 ### Conflicts
 
-If a note was changed on two devices while they couldn't reach each other, you'll get a copy named like `My note (conflict iPhone 2026-11-20 1405).md`. Look through both, keep what you need, and delete the copy. If you'd rather keep only the newest version, change **When a note changed on two devices** in settings.
+If a note was changed on two devices while they couldn't reach each other, the plugin first checks whether one version already contains the other. If it does, it just keeps the fuller one. If both have something the other doesn't, you'll get a copy named like `My note (conflict iPhone 2026-11-20 1405).md`. Look through both, keep what you need, and delete the copy. If you'd rather keep only the newest version, change **When a note changed on two devices** in settings.
 
 ### Version history
 
@@ -108,6 +108,12 @@ Run **Show version history of this note** from the command palette, or right cli
 - **Show sync status**
 - **Reconnect**
 - **Copy database setup SQL**
+
+### Updating your devices
+
+Each device lets the others know which version of the plugin it runs. If a newer version ever changes how syncing works, any device still on the older one pauses syncing and asks you to update it. Nothing on that device is lost: its changes wait and upload once it's updated. The device that's already up to date shows a one-time heads-up naming the device that needs updating.
+
+If you restore a vault from a backup, run **Forget this device's sync index** (below) before syncing. The backup brings back an old sync index too, which can make the plugin think a note changed on both sides and create a conflict copy.
 
 ### Starting fresh
 
@@ -142,6 +148,7 @@ The [self-hosting guide](SELF_HOSTING.md) walks through each step for every plat
 - Each device keeps a small index of what it last synced, so it can tell a real edit apart from a file that only had its timestamp touched. That is what makes deletes, renames and conflicts safe.
 - Changes from other devices arrive through Supabase Realtime. If that connection drops, the plugin checks for changes every 20 seconds until it is back.
 - Live editing uses private Realtime channels that only your account can join.
+- Each device saves a tiny file in the bucket under `.sbj-devices/` with its name, plugin version and sync format, so devices on different versions can tell when one of them needs an update.
 
 ### Database columns
 
@@ -202,6 +209,8 @@ group by tag order by count desc;
 
 **A window says lots of files are about to be deleted.** The plugin found many deletes at once and stopped to ask. If you meant to delete them, pick **Delete them**. If not, pick **Keep my files** and they'll be restored on every device. This can happen if another sync tool (iCloud, Syncthing, Remotely Save) is also syncing the same vault, so it's best to use only one.
 
+**The status bar says Sync paused.** Another device is on a newer version of the plugin that syncs differently. Update the plugin on this device and syncing picks up where it left off.
+
 **Live editing isn't working.** Both devices need to be connected and have the same note open. If you set up your database before version 1.2.0, run the setup again so private live channels are allowed.
 
 ## Privacy and security
@@ -221,7 +230,7 @@ npm install
 npm run dev
 ```
 
-Run `npm run lint` and `npm run build` before opening a pull request. See [CONTRIBUTING.md](CONTRIBUTING.md) for more.
+Run `npm run lint`, `npm test` and `npm run build` before opening a pull request. The tests live in `tests/` and run the real sync engine and live editing code against a fake vault and a fake Supabase, so they don't need a database. See [CONTRIBUTING.md](CONTRIBUTING.md) for more.
 
 ```
 src/
@@ -234,10 +243,12 @@ src/
 ├── schema.ts         database setup SQL
 ├── history.ts        version history and restore screens
 ├── delete-review.ts  asks before deleting lots of files
+├── devices.ts        lets devices see each other's versions
 ├── confirm.ts        confirm windows for risky actions
 ├── status.ts         status bar
 ├── frontmatter.ts    frontmatter parser
 └── live/             live editing (Yjs, cursors, presence)
+tests/                sync decisions, conflicts, deletes, live editing and random two-device sessions
 ```
 
 ## License

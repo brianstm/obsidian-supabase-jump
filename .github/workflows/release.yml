@@ -42,6 +42,7 @@ jobs:
         run: |
           npm ci
           npm run lint
+          npm test
           npm run build
 
       - name: Attest build provenance

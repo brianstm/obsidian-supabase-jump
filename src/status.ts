@@ -1,7 +1,7 @@
 import { setIcon, setTooltip } from "obsidian";
 import { timeAgo } from "./utils";
 
-export type StatusKind = "signed-out" | "connecting" | "synced" | "syncing" | "offline" | "error";
+export type StatusKind = "signed-out" | "connecting" | "synced" | "syncing" | "offline" | "error" | "paused";
 
 export interface StatusInfo {
 	kind: StatusKind;
@@ -10,6 +10,7 @@ export interface StatusInfo {
 	lastSync: number;
 	realtime: boolean;
 	error: string;
+	pausedBy: string;
 }
 
 const ICONS: Record<StatusKind, string> = {
@@ -19,6 +20,7 @@ const ICONS: Record<StatusKind, string> = {
 	syncing: "refresh-cw",
 	offline: "wifi-off",
 	error: "alert-triangle",
+	paused: "pause-circle",
 };
 
 export class StatusBar {
@@ -40,7 +42,7 @@ export class StatusBar {
 		this.lastKey = key;
 		setIcon(this.iconEl, ICONS[info.kind]);
 		this.el.toggleClass("is-syncing", info.kind === "syncing");
-		this.el.toggleClass("is-error", info.kind === "error");
+		this.el.toggleClass("is-error", info.kind === "error" || info.kind === "paused");
 		this.textEl.setText(label);
 		setTooltip(this.el, tip, { placement: "top" });
 	}
@@ -57,6 +59,8 @@ export class StatusBar {
 				return info.pending > 0 ? `Offline, ${info.pending} waiting` : "Offline";
 			case "error":
 				return "Sync error";
+			case "paused":
+				return "Sync paused";
 			case "synced":
 				return info.peers.length > 0 ? `Live with ${info.peers.length}` : "Synced";
 		}
@@ -65,6 +69,7 @@ export class StatusBar {
 	private tooltip(info: StatusInfo): string {
 		const lines: string[] = [];
 		if (info.kind === "error" && info.error) lines.push(info.error);
+		if (info.kind === "paused") lines.push(`${info.pausedBy} is on a newer version. Update the plugin here to keep syncing.`);
 		if (info.peers.length > 0) lines.push(`Also editing this note: ${info.peers.join(", ")}`);
 		if (info.lastSync > 0) lines.push(`Last full sync ${timeAgo(info.lastSync)}`);
 		if (info.kind === "synced" && !info.realtime) lines.push("Live updates paused, checking every 20 seconds");

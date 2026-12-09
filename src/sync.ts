@@ -11,9 +11,11 @@ import { parseFrontmatter } from "./frontmatter";
 import { DB_TABLE, STORAGE_BUCKET, VERSIONS_TABLE } from "./schema";
 import { FileEntry, SyncState } from "./sync-state";
 import { DeleteReviewModal } from "./delete-review";
+import { DeviceInfo, RECENT_DEVICE_MS, SYNC_FORMAT, listDevices, reportDevice } from "./devices";
 import { Connection, isNetworkError } from "./supabase";
 import {
 	conflictPath,
+	covers,
 	errorCode,
 	errorMessage,
 	hashString,
@@ -56,6 +58,7 @@ export interface SyncHost {
 	saveSettings(): Promise<void>;
 	onActivity(): void;
 	pluginDir: string;
+	version: string;
 }
 
 type Op = { type: "push" } | { type: "delete" } | { type: "rename"; from: string };
@@ -77,6 +80,7 @@ const MASS_DELETE_SHARE = 0.1;
 const DELETE_BURST_LIMIT = 20;
 const DELETE_BURST_WINDOW_MS = 60000;
 const HELD_DELETE_RECHECK_MS = 5000;
+const DEVICE_CHECK_MS = 10 * 60 * 1000;
 
 function isDelete(d: Decision): boolean {
 	return d === "delete-local" || d === "delete-remote";
@@ -181,6 +185,11 @@ export class SyncEngine {
 	private reviewOpen = false;
 	private reviewDismissed = false;
 	private deleteChoice: { paths: Set<string>; keep: boolean } | null = null;
+	private paused: { vaultId: string; by: DeviceInfo } | null = null;
+	private pausedNoticeShown = false;
+	private devicesCheckedAt = 0;
+	private devicesPromise: Promise<void> | null = null;
+	private warnedDevices = new Set<string>();
 
 	constructor(private host: SyncHost) {
 		this.state = new SyncState(
@@ -199,6 +208,63 @@ export class SyncEngine {
 
 	get realtimeUp(): boolean {
 		return this.channelJoined;
+	}
+
+	get pausedBy(): DeviceInfo | null {
+		return this.paused && this.paused.vaultId === this.settings.vaultId ? this.paused.by : null;
+	}
+
+	private checkDevices(): Promise<void> {
+		if (this.devicesPromise) return this.devicesPromise;
+		if (Date.now() - this.devicesCheckedAt < DEVICE_CHECK_MS) return Promise.resolve();
+		const p = this.doCheckDevices().finally(() => {
+			if (this.devicesPromise === p) this.devicesPromise = null;
+		});
+		this.devicesPromise = p;
+		return p;
+	}
+
+	private async doCheckDevices(): Promise<void> {
+		const vaultId = this.settings.vaultId;
+		const now = Date.now();
+		const self: DeviceInfo = {
+			id: this.settings.deviceId,
+			name: this.settings.deviceName,
+			version: this.host.version,
+			format: SYNC_FORMAT,
+			seen: now,
+		};
+		try {
+			await reportDevice(this.client, this.userId, vaultId, self);
+			const others = (await listDevices(this.client, this.userId, vaultId)).filter((d) => d.id !== self.id);
+			const newer = others.filter((d) => d.format > SYNC_FORMAT).sort((a, b) => b.format - a.format)[0];
+			this.paused = newer ? { vaultId, by: newer } : null;
+			if (!newer) this.pausedNoticeShown = false;
+			for (const d of others) {
+				if (d.format >= SYNC_FORMAT || now - d.seen > RECENT_DEVICE_MS || this.warnedDevices.has(d.id)) continue;
+				this.warnedDevices.add(d.id);
+				new Notice(
+					`Supabase jump: ${d.name} is on an older version (${d.version}) and has paused syncing. Update the plugin there to get it syncing again.`,
+					12000,
+				);
+			}
+			this.devicesCheckedAt = Date.now();
+			this.host.onActivity();
+		} catch (err) {
+			if (isNetworkError(err)) throw err;
+			this.devicesCheckedAt = Date.now();
+			console.warn("Supabase jump: could not check the other devices", err);
+		}
+	}
+
+	private noticePaused(silent: boolean): void {
+		const by = this.pausedBy;
+		if (!by || (silent && this.pausedNoticeShown)) return;
+		this.pausedNoticeShown = true;
+		new Notice(
+			`Supabase jump: syncing is paused. ${by.name} is on a newer version (${by.version}) that syncs differently. Update the plugin on this device to keep syncing. Your changes here are kept and will upload after the update.`,
+			15000,
+		);
 	}
 
 	private get settings(): SupaBaseJumpSettings {
@@ -750,6 +816,18 @@ export class SyncEngine {
 			case "conflict":
 				if (!row) return;
 				if (await this.sameContent(path, row, stat)) return;
+				if (!row.is_binary) {
+					const local = this.live?.currentText(path) ?? (await this.readText(path));
+					const remote = row.content ?? "";
+					if (covers(remote, local)) {
+						await this.pullRow(row);
+						return;
+					}
+					if (covers(local, remote)) {
+						await this.pushPath(path, { force: true });
+						return;
+					}
+				}
 				if (this.settings.conflictMode === "keep-both") {
 					await this.keepBoth(row);
 				} else if ((stat?.mtime ?? 0) > row.mtime) {
@@ -855,6 +933,12 @@ export class SyncEngine {
 		try {
 			await this.checkSchema();
 			if (this.cancelled(run)) return;
+			await this.checkDevices();
+			if (this.cancelled(run)) return;
+			if (this.pausedBy) {
+				this.noticePaused(silent);
+				return;
+			}
 			await this.flushQueue();
 			if (this.cancelled(run)) return;
 
@@ -977,6 +1061,12 @@ export class SyncEngine {
 		try {
 			await this.checkSchema();
 			if (this.cancelled(run)) return;
+			await this.checkDevices();
+			if (this.cancelled(run)) return;
+			if (this.pausedBy) {
+				this.noticePaused(silent);
+				return;
+			}
 			const since = new Date(Date.parse(this.state.cursor) - CURSOR_SLACK_MS).toISOString();
 			const rows = await this.listRemote(since, run);
 			if (this.cancelled(run)) return;
@@ -1043,7 +1133,7 @@ export class SyncEngine {
 				"postgres_changes",
 				{ event: "*", schema: "public", table: DB_TABLE, filter: `vault_id=eq.${vaultId}` },
 				(payload) => {
-					if (this.channel !== channel || this.host.connection.disposed) return;
+					if (this.channel !== channel || this.host.connection.disposed || this.pausedBy) return;
 					const run = this.runId;
 					const row = payload.eventType === "DELETE" ? null : (payload.new);
 					if (!row) {
@@ -1250,8 +1340,13 @@ export class SyncEngine {
 		}, wait);
 	}
 
+	async flushNow(): Promise<void> {
+		await this.flushQueue();
+		await this.state.flush();
+	}
+
 	async flushQueue(): Promise<void> {
-		if (this.flushing || this.queue.size === 0) return;
+		if (this.flushing || this.queue.size === 0 || this.pausedBy) return;
 		if (!this.host.connection.ready || !this.settings.vaultId) return;
 
 		const run = this.runId;
@@ -1267,7 +1362,8 @@ export class SyncEngine {
 
 		try {
 			await this.checkSchema();
-			if (this.cancelled(run)) {
+			if (!this.cancelled(run)) await this.checkDevices();
+			if (this.cancelled(run) || this.pausedBy) {
 				for (const [path, op] of items) this.requeue(path, op);
 				return;
 			}
@@ -1312,7 +1408,7 @@ export class SyncEngine {
 			}
 		}
 
-		if (this.cancelled(run)) return;
+		if (this.cancelled(run) || this.pausedBy) return;
 
 		if (offline) {
 			this.host.connection.markOffline();
@@ -1485,6 +1581,8 @@ export class SyncEngine {
 		this.running = 0;
 		this.flushing = false;
 		this.schemaChecked = false;
+		this.devicesCheckedAt = 0;
+		this.devicesPromise = null;
 		void this.state.flush();
 	}
 }

@@ -52,6 +52,7 @@ export default class SupaBaseJumpPlugin extends Plugin {
 			saveSettings: () => this.saveSettings(),
 			onActivity: () => this.queueStatus(),
 			pluginDir: this.pluginDir,
+			version: this.manifest.version,
 		});
 		this.live = new LiveManager({
 			app: this.app,
@@ -350,7 +351,10 @@ export default class SupaBaseJumpPlugin extends Plugin {
 		const doc = activeDocument;
 		this.registerDomEvent(doc, "visibilitychange", () => {
 			if (doc.visibilityState === "visible") void this.onResume();
-			else this.connection.pause();
+			else {
+				if (this.servicesRunning) void this.sync.flushNow();
+				this.connection.pause();
+			}
 		});
 		this.registerDomEvent(window, "online", () => void this.onResume());
 		this.registerDomEvent(window, "offline", () => this.connection.markOffline());
@@ -410,7 +414,8 @@ export default class SupaBaseJumpPlugin extends Plugin {
 		const active = this.app.workspace.getActiveFile();
 		const peers = this.live?.peersFor(active?.path ?? null).map((p) => p.name) ?? [];
 		let kind: StatusInfo["kind"];
-		if (state === "online") kind = this.sync.busy ? "syncing" : "synced";
+		const pausedBy = this.sync?.pausedBy ?? null;
+		if (state === "online") kind = pausedBy ? "paused" : this.sync.busy ? "syncing" : "synced";
 		else if (state === "connecting") kind = "connecting";
 		else if (state === "offline") kind = "offline";
 		else if (state === "error") kind = "error";
@@ -422,6 +427,7 @@ export default class SupaBaseJumpPlugin extends Plugin {
 			lastSync: this.settings.lastSyncTime,
 			realtime: this.sync?.realtimeUp ?? false,
 			error: this.connection?.lastError ?? "",
+			pausedBy: pausedBy ? `${pausedBy.name} (${pausedBy.version})` : "",
 		};
 	}
 
@@ -447,6 +453,9 @@ export default class SupaBaseJumpPlugin extends Plugin {
 				break;
 			case "error":
 				parts.push(`Something went wrong. ${info.error}`);
+				break;
+			case "paused":
+				parts.push(`Syncing is paused because ${info.pausedBy} is on a newer version. Update the plugin on this device to keep syncing.`);
 				break;
 			default:
 				parts.push("Not connected.");

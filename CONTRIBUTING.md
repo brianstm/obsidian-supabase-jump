@@ -25,8 +25,9 @@ npm run dev
 Before you open a pull request:
 
 1. Run `npm run lint` and fix anything it reports.
-2. Run `npm run build` to make sure it compiles.
-3. Try your change on desktop, and on mobile if it touches syncing or live editing.
-4. Keep comments short and only where the code isn't obvious.
+2. Run `npm test`. If you change how syncing decides what to do, add a test in `tests/` for the case you're fixing.
+3. Run `npm run build` to make sure it compiles.
+4. Try your change on desktop, and on mobile if it touches syncing or live editing.
+5. Keep comments short and only where the code isn't obvious.
 
 If your change needs new database columns or tables, add them to `src/schema.ts` in a way that is safe to run more than once, and make the plugin keep working for people who haven't run the new setup yet.

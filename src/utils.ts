@@ -103,6 +103,14 @@ export async function runPool<T>(
 	await Promise.all(runners);
 }
 
+// True when `newer` keeps everything in `older`: one block of added text, or every line of `older` still present.
+export function covers(newer: string, older: string): boolean {
+	const d = commonDiff(older, newer);
+	if (!d || d.deleteCount === 0) return true;
+	const lines = new Set(newer.split("\n"));
+	return older.split("\n").every((line) => !line.trim() || lines.has(line));
+}
+
 export function commonDiff(
 	from: string,
 	to: string,

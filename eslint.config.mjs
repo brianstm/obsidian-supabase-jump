@@ -33,6 +33,9 @@ export default tseslint.config(
 	{
 		ignores: [
 			"node_modules",
+			"tests",
+			"scripts",
+			".test-build",
 			"dist",
 			"esbuild.config.mjs",
 			"eslint.config.js",
