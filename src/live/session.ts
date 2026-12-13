@@ -61,10 +61,10 @@ export class LiveSession {
 	doc: Y.Doc;
 	seed: Seed;
 	peers = new Map<string, PeerInfo>();
-	seenDevices = new Set<string>();
 	cursors = new Map<string, RelCursor>();
 	joined = false;
 	presenceSynced = false;
+	dormant = false;
 
 	private channel: RealtimeChannel | null = null;
 	private everJoined = false;
@@ -161,6 +161,7 @@ export class LiveSession {
 			if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
 				this.joined = true;
 				this.everJoined = true;
+				if (this.dormant) return;
 				void ch.track({ ...this.host.me });
 				this.sendHello();
 				return;
@@ -184,6 +185,11 @@ export class LiveSession {
 		if (ch) void this.host.client.removeChannel(ch);
 	}
 
+	get connected(): boolean {
+		const state = String(this.channel?.state ?? "closed");
+		return this.joined && state !== "errored" && state !== "closed";
+	}
+
 	resync(): void {
 		if (this.disposed) return;
 		const ch = this.channel;
@@ -202,7 +208,6 @@ export class LiveSession {
 			for (const meta of metas) {
 				if (!meta.key || meta.key === this.host.me.key) continue;
 				next.set(meta.key, { key: meta.key, deviceId: meta.deviceId, name: meta.name, color: meta.color });
-				if (meta.deviceId) this.seenDevices.add(meta.deviceId);
 			}
 		}
 		for (const key of this.cursors.keys()) {
@@ -292,8 +297,23 @@ export class LiveSession {
 		this.send(msg);
 	}
 
+	// A note that was just closed stays around briefly in case it's reopened, but stops
+	// taking part so other devices don't treat its (soon stale) text as current.
+	setDormant(dormant: boolean): void {
+		if (this.disposed || this.dormant === dormant) return;
+		this.dormant = dormant;
+		const ch = this.channel;
+		if (!ch || !this.joined) return;
+		if (dormant) {
+			void ch.untrack();
+			return;
+		}
+		void ch.track({ ...this.host.me });
+		this.sendHello();
+	}
+
 	private onMessage(msg: Message): void {
-		if (this.disposed || msg.from === this.host.me.key) return;
+		if (this.disposed || this.dormant || msg.from === this.host.me.key) return;
 		switch (msg.t) {
 			case "chunk":
 				this.onChunk(msg);

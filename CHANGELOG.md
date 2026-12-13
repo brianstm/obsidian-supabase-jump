@@ -5,6 +5,21 @@ All notable changes to SupaBase Jump will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.5] - 2026-12-13
+
+### Fixed
+
+- Opening a note that was already open on another device could make a conflict copy named after the device you opened it on, even when you hadn't edited anything there. This happened most after a device was away for a while (app closed for days, killed in the background, Mac asleep) and the note had lines changed or removed elsewhere. The plugin now checks which version was last saved to the server, so a device that only had an older copy just catches up. Copies are only made when both sides really have their own changes
+- A note that was open on screen was skipped by normal sync. If no other device had it open live, it could stay on an old version until you closed and reopened it. Open notes now get the latest version too
+- An upload could replace a newer version on the server with an older one, for example from a device that was asleep or offline. Uploads now only go through if the server still has the version the device last saw. If someone else saved in between, the two are compared first, and if they really differ a conflict copy is kept so nothing is lost
+- When a device sees a note that only differs because it missed some updates (its text matches an older saved version), it updates instead of making a copy. This needs version history set up in the database, which the one-click setup already does
+- Notes now keep their creation and modified time when they sync to another device, so sorting by created time works the same everywhere. Some systems, like iOS, may not let apps set the creation time
+- A note closed a moment ago no longer takes part in live editing with other devices, so its soon-to-be-old text isn't treated as current
+
+### Added
+
+- Tests that act like real devices: an app closed for days, killed in the background, a Mac that sleeps with a note open, opening and closing notes, an index carried over from an older version, and more. Several of them fail on 1.2.4 and pass now
+
 ## [1.2.4] - 2026-12-09
 
 ### Fixed

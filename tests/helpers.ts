@@ -9,13 +9,15 @@ Object.defineProperty(globalThis, "navigator", { value: { onLine: true }, config
 export const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 
 export class FakeVault {
-	files = new Map<string, { text: string; mtime: number }>();
+	files = new Map<string, { text: string; mtime: number; ctime?: number }>();
 	trashed: string[] = [];
 	clock = 1000;
 	configDir = ".obsidian";
 
-	set(path: string, text: string): void {
-		this.files.set(path, { text, mtime: ++this.clock });
+	set(path: string, text: string, times?: { ctime?: number; mtime?: number }): void {
+		const old = this.files.get(path);
+		const mtime = times?.mtime ?? ++this.clock;
+		this.files.set(path, { text, mtime, ctime: times?.ctime ?? old?.ctime ?? mtime });
 	}
 	text(path: string): string | undefined {
 		return this.files.get(path)?.text;
@@ -37,12 +39,12 @@ export class FakeVault {
 	getAbstractFileByPath = (p: string) => (this.files.has(p) ? { path: p } : null);
 	getFileByPath = (p: string) => {
 		const f = this.files.get(p);
-		return f ? { path: p, extension: p.split(".").pop(), stat: { mtime: f.mtime, size: f.text.length } } : null;
+		return f ? { path: p, extension: p.split(".").pop(), stat: { mtime: f.mtime, ctime: f.ctime, size: f.text.length } } : null;
 	};
 	read = async (f: { path: string }) => this.files.get(f.path)?.text ?? "";
 	cachedRead = this.read;
-	create = async (p: string, d: string) => this.set(p, d);
-	modify = async (f: { path: string }, d: string) => this.set(f.path, d);
+	create = async (p: string, d: string, times?: { ctime?: number; mtime?: number }) => this.set(p, d, times);
+	modify = async (f: { path: string }, d: string, times?: { mtime?: number }) => this.set(f.path, d, times);
 	createFolder = async () => {};
 }
 
@@ -54,7 +56,15 @@ export interface ServerRow extends VaultFileRow {
 export class FakeServer {
 	rows = new Map<string, Any>();
 	storage = new Map<string, string>();
+	versions: { file_id: string; content: string; at: number }[] = [];
 	seq = 0;
+
+	// Same rule as the real trigger: keep the old text when it changes, at most once every 10 minutes.
+	snapshot(old: Any, next: Any): void {
+		if (!old || old.is_binary || old.content == null || old.content === next.content) return;
+		const recent = this.versions.some((v) => v.file_id === old.id && this.seq - v.at < 600);
+		if (!recent) this.versions.push({ file_id: old.id, content: old.content, at: this.seq });
+	}
 
 	stamp(): string {
 		return new Date(Date.UTC(2026, 11, 1, 0, 0, ++this.seq)).toISOString();
@@ -85,7 +95,12 @@ export class FakeServer {
 		const server = this;
 		const from = (_table: string) => {
 			const q: Any = { op: "select", filters: [] as [string, unknown][], payload: null, cols: "" };
-			for (const m of ["order", "range", "limit", "gte", "gt", "not", "single", "maybeSingle"]) q[m] = () => q;
+			for (const m of ["order", "range", "limit", "gte", "gt", "not"]) q[m] = () => q;
+			q.single = () => {
+				q.one = true;
+				return q;
+			};
+			q.maybeSingle = q.single;
 			q.select = (cols?: string) => {
 				q.cols = cols ?? "";
 				return q;
@@ -98,9 +113,10 @@ export class FakeServer {
 				q.filters.push([k, v]);
 				return q;
 			};
-			q.upsert = (r: Any) => {
+			q.upsert = (r: Any, opts?: Any) => {
 				q.op = "upsert";
 				q.payload = r;
+				q.ignore = opts?.ignoreDuplicates === true;
 				return q;
 			};
 			q.update = (r: Any) => {
@@ -121,21 +137,27 @@ export class FakeServer {
 				q.filters.every(([k, v]: [string, unknown]) => (Array.isArray(v) ? v.includes(row[k]) : row[k] === v));
 			q.then = (res: Any, rej: Any) => {
 				let data: Any = null;
-				if (_table !== "vault_files") data = [];
+				if (_table === "vault_file_versions") {
+					data = server.versions.filter((v) => match(v)).reverse().map((v) => ({ content: v.content }));
+				} else if (_table !== "vault_files") data = [];
 				else if (q.op === "upsert") {
 					const rows = Array.isArray(q.payload) ? q.payload : [q.payload];
-					const saved = rows.map((r: Any) => {
+					const saved: Any[] = [];
+					for (const r of rows) {
+						if (q.ignore && server.rows.has(r.id)) continue;
+						server.snapshot(server.rows.get(r.id), r);
 						const row = { ...server.rows.get(r.id), ...r, updated_at: server.stamp() };
 						server.rows.set(row.id, row);
-						return row;
-					});
-					data = Array.isArray(q.payload) ? saved : saved[0];
+						saved.push({ ...row });
+					}
+					data = q.one ? saved[0] : saved;
 				} else if (q.op === "update") {
 					data = [];
 					for (const row of server.rows.values()) {
 						if (!match(row)) continue;
+						server.snapshot({ ...row }, q.payload);
 						Object.assign(row, q.payload, { updated_at: server.stamp() });
-						data.push(row);
+						data.push({ ...row });
 					}
 				} else if (q.op === "delete") {
 					data = [...server.rows.values()].filter(match);

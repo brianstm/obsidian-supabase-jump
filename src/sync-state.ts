@@ -17,7 +17,7 @@ interface StateFile {
 	files: Record<string, FileEntry>;
 }
 
-const SAVE_DELAY_MS = 1500;
+const SAVE_DELAY_MS = 500;
 
 export class SyncState {
 	private files = new Map<string, FileEntry>();

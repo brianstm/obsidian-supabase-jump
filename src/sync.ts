@@ -1,4 +1,4 @@
-import { App, Notice, Platform, TFile, TFolder, normalizePath } from "obsidian";
+import { App, DataWriteOptions, Notice, Platform, TFile, TFolder, normalizePath } from "obsidian";
 import { REALTIME_SUBSCRIBE_STATES, SupabaseClient } from "@supabase/supabase-js";
 import {
 	SupaBaseJumpSettings,
@@ -49,6 +49,7 @@ export interface LiveHooks {
 	isLive(path: string): boolean;
 	handleRemoteRow(path: string, row: VaultFileRow, canMerge: boolean): boolean;
 	currentText(path: string): string | null;
+	noteSynced(path: string, h: string, ru: string): void;
 }
 
 export interface SyncHost {
@@ -63,7 +64,7 @@ export interface SyncHost {
 
 type Op = { type: "push" } | { type: "delete" } | { type: "rename"; from: string };
 
-const META_COLUMNS = "id,path,is_binary,storage_path,platform,mtime,size,deleted,updated_at";
+const META_COLUMNS = "id,path,is_binary,storage_path,platform,mtime,ctime,size,deleted,updated_at";
 const DEVICE_COLUMNS = ",device_id,device_name";
 const PAGE_SIZE = 1000;
 const CONTENT_BATCH_BYTES = 1_500_000;
@@ -99,6 +100,13 @@ export function pathFromRowId(vaultId: string, id: string): string | null {
 	const prefix = `${vaultId}::`;
 	if (!id.startsWith(prefix)) return null;
 	return id.slice(prefix.length).replace(/__SLASH__/g, "/");
+}
+
+function rowTimes(row: VaultFileRow): DataWriteOptions | undefined {
+	const times: DataWriteOptions = {};
+	if (row.mtime > 0) times.mtime = row.mtime;
+	if (row.ctime && row.ctime > 0 && row.ctime <= row.mtime) times.ctime = row.ctime;
+	return times.mtime || times.ctime ? times : undefined;
 }
 
 function toStoragePath(userId: string, vaultId: string, filePath: string): string {
@@ -436,13 +444,13 @@ export class SyncEngine {
 		return this.legacySchema ? META_COLUMNS : META_COLUMNS + DEVICE_COLUMNS;
 	}
 
-	private async statLocal(path: string): Promise<{ mtime: number; size: number } | null> {
+	private async statLocal(path: string): Promise<{ mtime: number; size: number; ctime: number } | null> {
 		const file = this.vault.getFileByPath(path);
-		if (file) return { mtime: file.stat.mtime, size: file.stat.size };
+		if (file) return { mtime: file.stat.mtime, size: file.stat.size, ctime: file.stat.ctime || file.stat.mtime };
 		try {
 			const stat = await this.vault.adapter.stat(path);
 			if (!stat || stat.type !== "file") return null;
-			return { mtime: stat.mtime, size: stat.size };
+			return { mtime: stat.mtime, size: stat.size, ctime: stat.ctime || stat.mtime };
 		} catch {
 			return null;
 		}
@@ -490,7 +498,7 @@ export class SyncEngine {
 			path,
 			platform: this.platformFor(path),
 			mtime: stat.mtime,
-			ctime: stat.mtime,
+			ctime: stat.ctime,
 			size: stat.size,
 			deleted: false,
 			updated_at: new Date().toISOString(),
@@ -508,7 +516,8 @@ export class SyncEngine {
 				.from(STORAGE_BUCKET)
 				.upload(storagePath, data, { upsert: true });
 			if (uploadErr) throw new Error(`upload failed, ${uploadErr.message}`);
-			const ru = await this.upsert({ ...base, is_binary: true, storage_path: storagePath, content: null });
+			const ru = await this.save({ ...base, is_binary: true, storage_path: storagePath, content: null }, entry, opts);
+			if (ru === null) return this.resolveRace(path);
 			this.state.set(path, { lm: stat.mtime, ls: stat.size, ru });
 			return;
 		}
@@ -526,15 +535,81 @@ export class SyncEngine {
 			? parseFrontmatter(content)
 			: { properties: {}, tags: [] as string[] };
 
-		const ru = await this.upsert({
-			...base,
-			is_binary: false,
-			storage_path: null,
-			content,
-			frontmatter: Object.keys(properties).length > 0 ? properties : null,
-			tags: tags.length > 0 ? tags : null,
-		});
+		const ru = await this.save(
+			{
+				...base,
+				is_binary: false,
+				storage_path: null,
+				content,
+				frontmatter: Object.keys(properties).length > 0 ? properties : null,
+				tags: tags.length > 0 ? tags : null,
+			},
+			entry,
+			opts,
+		);
+		if (ru === null) return this.resolveRace(path);
 		this.state.set(path, { h, lm: stat.mtime, ls: stat.size, ru });
+		this.live?.noteSynced(path, h, ru);
+	}
+
+	// Uploads only replace the server copy this device last saw. If another device saved
+	// in between, the change is merged like any other conflict instead of overwriting it.
+	private save(
+		row: Record<string, unknown>,
+		entry: FileEntry | undefined,
+		opts: { force?: boolean },
+	): Promise<string | null> {
+		if (opts.force) return this.upsert(row);
+		if (!entry?.ru) return this.withLegacy(row, (r) => this.client.from(DB_TABLE).upsert(r, { onConflict: "id", ignoreDuplicates: true }).select("updated_at"));
+		const ru = entry.ru;
+		return this.withLegacy(row, (r) => {
+			const { id, ...fields } = r;
+			return this.client.from(DB_TABLE).update(fields).eq("id", id as string).eq("updated_at", ru).select("updated_at");
+		});
+	}
+
+	private async withLegacy(
+		row: Record<string, unknown>,
+		run: (row: Record<string, unknown>) => PromiseLike<{ data: { updated_at: string }[] | null; error: { message: string; code?: string } | null }>,
+	): Promise<string | null> {
+		const { data, error } = await run(row);
+		if (error) {
+			if (!this.legacySchema && errorCode(error) === "PGRST204" && /device_/.test(error.message)) {
+				this.legacySchema = true;
+				const { device_id: _a, device_name: _b, ...rest } = row;
+				return this.withLegacy(rest, run);
+			}
+			throw new Error(error.message);
+		}
+		return data?.[0]?.updated_at ?? null;
+	}
+
+	private async resolveRace(path: string): Promise<void> {
+		const row = await this.fetchRow(path);
+		if (!row || row.updated_at === this.state.get(path)?.ru) {
+			await this.pushPath(path, { force: true });
+			return;
+		}
+		await this.applyRow(row, { allowPush: true });
+	}
+
+	private async fetchRow(path: string): Promise<VaultFileRow | null> {
+		const { data, error } = await this.client
+			.from(DB_TABLE)
+			.select(`${this.columns()},content`)
+			.eq("id", toRowId(this.settings.vaultId, path));
+		if (error) throw new Error(error.message);
+		return (data as unknown as VaultFileRow[] | null)?.[0] ?? null;
+	}
+
+	async refreshLive(path: string): Promise<void> {
+		if (!this.host.connection.ready || !this.settings.vaultId || this.pausedBy) return;
+		try {
+			const row = await this.fetchRow(path);
+			if (row && !row.deleted && !row.is_binary) await this.applyRow(row, { allowPush: true });
+		} catch (err) {
+			if (!isNetworkError(err)) console.warn(`Supabase jump: could not check "${path}"`, err);
+		}
 	}
 
 	private async upsert(row: Record<string, unknown>): Promise<string> {
@@ -590,7 +665,7 @@ export class SyncEngine {
 						storage_path: newKey,
 						content: null,
 						mtime: stat.mtime,
-						ctime: stat.mtime,
+						ctime: stat.ctime,
 						size: stat.size,
 						deleted: false,
 						updated_at: new Date().toISOString(),
@@ -612,20 +687,20 @@ export class SyncEngine {
 		if (this.state.get(from) || entry) await this.deleteRemote(from);
 	}
 
-	private async writeText(path: string, content: string): Promise<void> {
+	private async writeText(path: string, content: string, times?: DataWriteOptions): Promise<void> {
 		await this.ensureFolder(path);
 		const file = this.vault.getFileByPath(path);
-		if (file) await this.vault.modify(file, content);
-		else if (this.isConfigPath(path)) await this.vault.adapter.write(path, content);
-		else await this.vault.create(path, content);
+		if (file) await this.vault.modify(file, content, times?.mtime ? { mtime: times.mtime } : undefined);
+		else if (this.isConfigPath(path)) await this.vault.adapter.write(path, content, times);
+		else await this.vault.create(path, content, times);
 	}
 
-	private async writeBinary(path: string, data: ArrayBuffer): Promise<void> {
+	private async writeBinary(path: string, data: ArrayBuffer, times?: DataWriteOptions): Promise<void> {
 		await this.ensureFolder(path);
 		const file = this.vault.getFileByPath(path);
-		if (file) await this.vault.modifyBinary(file, data);
-		else if (this.isConfigPath(path)) await this.vault.adapter.writeBinary(path, data);
-		else await this.vault.createBinary(path, data);
+		if (file) await this.vault.modifyBinary(file, data, times?.mtime ? { mtime: times.mtime } : undefined);
+		else if (this.isConfigPath(path)) await this.vault.adapter.writeBinary(path, data, times);
+		else await this.vault.createBinary(path, data, times);
 	}
 
 	private isConfigPath(path: string): boolean {
@@ -659,7 +734,7 @@ export class SyncEngine {
 			const { data, error } = await this.client.storage.from(STORAGE_BUCKET).download(row.storage_path);
 			if (error || !data) throw new Error(`download failed, ${error?.message ?? "no data"}`);
 			const buffer = await data.arrayBuffer();
-			await this.writeBinary(targetPath, buffer);
+			await this.writeBinary(targetPath, buffer, targetPath === row.path ? rowTimes(row) : undefined);
 			if (targetPath === row.path) {
 				const stat = await this.statLocal(targetPath);
 				this.state.set(row.path, { lm: stat?.mtime ?? 0, ls: stat?.size ?? 0, ru: row.updated_at });
@@ -668,7 +743,7 @@ export class SyncEngine {
 		}
 
 		const content = row.content ?? (await this.fetchContent(row.id));
-		await this.writeText(targetPath, content);
+		await this.writeText(targetPath, content, targetPath === row.path ? rowTimes(row) : undefined);
 		if (targetPath === row.path) {
 			const stat = await this.statLocal(targetPath);
 			this.state.set(row.path, {
@@ -827,6 +902,10 @@ export class SyncEngine {
 						await this.pushPath(path, { force: true });
 						return;
 					}
+					if (await this.isOldVersion(row, local)) {
+						await this.pullRow(row);
+						return;
+					}
 				}
 				if (this.settings.conflictMode === "keep-both") {
 					await this.keepBoth(row);
@@ -839,9 +918,45 @@ export class SyncEngine {
 			case "compare":
 				if (!row) return;
 				if (await this.sameContent(path, row, stat)) return;
+				if (!row.is_binary) {
+					const local = this.live?.currentText(path) ?? (await this.readText(path));
+					const remote = row.content ?? "";
+					if (covers(remote, local)) {
+						await this.pullRow(row);
+						return;
+					}
+					if (covers(local, remote)) {
+						await this.pushPath(path, { force: true });
+						return;
+					}
+					if (await this.isOldVersion(row, local)) {
+						await this.pullRow(row);
+						return;
+					}
+					await this.keepBoth(row);
+					return;
+				}
 				if ((stat?.mtime ?? 0) >= row.mtime) await this.pushPath(path, { force: true });
 				else await this.pullRow(row);
 				return;
+		}
+	}
+
+	// The local text matches a version this note had on the server before, so this device
+	// simply missed later changes and has nothing of its own to keep.
+	private async isOldVersion(row: VaultFileRow, local: string): Promise<boolean> {
+		if (!this.hasHistory) return false;
+		try {
+			const { data, error } = await this.client
+				.from(VERSIONS_TABLE)
+				.select("content")
+				.eq("file_id", row.id)
+				.order("created_at", { ascending: false })
+				.limit(50);
+			if (error) return false;
+			return ((data ?? []) as { content: string | null }[]).some((v) => v.content === local);
+		} catch {
+			return false;
 		}
 	}
 
@@ -951,6 +1066,7 @@ export class SyncEngine {
 
 			const plan: { path: string; decision: Decision; row?: VaultFileRow; stat: { mtime: number; size: number } | null }[] = [];
 			let newest = "";
+			const liveRows: VaultFileRow[] = [];
 
 			for (const path of all) {
 				if (this.cancelled(run)) return;
@@ -958,7 +1074,10 @@ export class SyncEngine {
 				if (row && row.updated_at > newest) newest = row.updated_at;
 				if (this.shouldSkip(path)) continue;
 				if (row && !this.wantsRow(row)) continue;
-				if (row && this.live?.isLive(path) && !row.deleted) continue;
+				if (row && this.live?.isLive(path) && !row.deleted) {
+					if (!row.is_binary && this.state.get(path)?.ru !== row.updated_at) liveRows.push(row);
+					continue;
+				}
 
 				const entry = this.state.get(path);
 				const stat = local.has(path) || entry ? await this.statLocal(path) : null;
@@ -1015,6 +1134,16 @@ export class SyncEngine {
 					console.error(`Supabase jump: could not sync "${item.path}"`, err);
 				}
 			});
+			if (this.cancelled(run)) return;
+			for (const row of liveRows) {
+				if (this.cancelled(run)) return;
+				try {
+					await this.applyRow(row, { allowPush: true });
+				} catch (err) {
+					if (isNetworkError(err)) throw err;
+					errors.push(row.path);
+				}
+			}
 			if (this.cancelled(run)) return;
 
 			this.state.setCursor(newest);

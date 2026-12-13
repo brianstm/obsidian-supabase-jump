@@ -2,7 +2,7 @@ import { App, Notice } from "obsidian";
 import { Connection } from "../supabase";
 import { SupaBaseJumpSettings, defaultDeviceName } from "../settings";
 import { LiveHooks, SyncEngine, VaultFileRow } from "../sync";
-import { commonDiff, conflictPath, covers, hash32, randomId } from "../utils";
+import { commonDiff, conflictPath, covers, hash32, hashString, randomId } from "../utils";
 import { BindingHost, LiveBinding } from "./binding";
 import { LiveSession, ORIGIN_EXTERNAL, PeerInfo, SessionHost } from "./session";
 
@@ -13,9 +13,10 @@ const PEER_COLORS = [
 
 const MAX_LIVE_CHARS = 1_500_000;
 const ATTACH_DELAY_MS = 120;
-const CLOSE_GRACE_MS = 30000;
-const LIVE_MEMORY_MS = 5 * 60 * 1000;
+const CLOSE_GRACE_MS = 3000;
+const LIVE_MEMORY_MS = 2 * 60 * 1000;
 const PRESENCE_WAIT_MS = 4000;
+const SETTLE_MS = 4000;
 
 interface Entry {
 	session: LiveSession;
@@ -40,6 +41,9 @@ export class LiveManager implements BindingHost, LiveHooks {
 	private me: PeerInfo | null = null;
 	private liveDevices = new Map<string, Map<string, number>>();
 	private present = new Map<string, Set<string>>();
+	// Versions of each note this device knows were saved to the server: hash -> server time.
+	private known = new Map<string, Map<string, string>>();
+	private baseRu = new WeakMap<LiveSession, string>();
 	private waitingRows = new Map<string, { row: VaultFileRow; canMerge: boolean; text: string; timer: number }>();
 
 	constructor(private host: LiveManagerHost) {}
@@ -90,7 +94,14 @@ export class LiveManager implements BindingHost, LiveHooks {
 	}
 
 	resync(): void {
-		for (const entry of this.entries.values()) entry.session.resync();
+		for (const [path, entry] of this.entries) {
+			// While this device was cut off, others may have typed things it never got live.
+			if (!entry.session.connected) {
+				this.liveDevices.delete(path);
+				this.present.delete(path);
+			}
+			entry.session.resync();
+		}
 	}
 
 	refreshUi(): void {
@@ -145,13 +156,18 @@ export class LiveManager implements BindingHost, LiveHooks {
 				this.retryWaitingRow(session.path);
 				this.host.onPeersChanged();
 			});
+			const synced = this.host.sync.state.get(path);
+			this.baseRu.set(session, synced?.ru ?? "");
+			if (synced?.h !== undefined) this.remember(path, synced.h, synced.ru);
 			session.start();
 			reused = false;
+			void this.host.sync.refreshLive(path);
 		}
 		if (entry.closeTimer !== null) {
 			window.clearTimeout(entry.closeTimer);
 			entry.closeTimer = null;
 		}
+		entry.session.setDormant(false);
 		if (entry.bindings.includes(binding)) return;
 		entry.bindings.push(binding);
 		const primary = entry.bindings.length === 1;
@@ -201,6 +217,8 @@ export class LiveManager implements BindingHost, LiveHooks {
 			if (wasPrimary) entry.bindings[0]?.setPrimary(true);
 			return;
 		}
+		this.rememberPeers(entry.session);
+		entry.session.setDormant(true);
 		entry.closeTimer = window.setTimeout(() => {
 			if (entry.bindings.length > 0) return;
 			this.retire(entry.session);
@@ -243,21 +261,49 @@ export class LiveManager implements BindingHost, LiveHooks {
 		session.dispose();
 	}
 
-	// Rows from a device that is (or just was) editing this note live are only snapshots
-	// of the shared text, often a little behind it. Applying them would undo newer typing.
-	private wasLive(path: string, deviceId: string, session: LiveSession): boolean {
-		if (session.seenDevices.has(deviceId)) return true;
+	private isPeer(deviceId: string, session: LiveSession): boolean {
 		for (const p of session.peers.values()) if (p.deviceId === deviceId) return true;
+		return false;
+	}
+
+	// A device that is (or just was) editing this note live saves snapshots of the shared text,
+	// often a little behind it. Applying those would undo newer typing.
+	private wasLive(path: string, deviceId: string, session: LiveSession): boolean {
+		if (this.isPeer(deviceId, session)) return true;
 		const at = this.liveDevices.get(path)?.get(deviceId);
 		return at !== undefined && Date.now() - at < LIVE_MEMORY_MS;
+	}
+
+	noteSynced(path: string, h: string, ru: string): void {
+		this.remember(path, h, ru);
+	}
+
+	private remember(path: string, h: string, ru: string): void {
+		let versions = this.known.get(path);
+		if (!versions) {
+			versions = new Map();
+			this.known.set(path, versions);
+		}
+		if ((versions.get(h) ?? "") < ru) versions.set(h, ru);
+		const session = this.entries.get(path)?.session;
+		if (session && hashString(session.text.toJSON()) === h && (this.baseRu.get(session) ?? "") < ru) {
+			this.baseRu.set(session, ru);
+		}
+	}
+
+	private newestKnown(path: string): string {
+		let newest = "";
+		for (const ru of this.known.get(path)?.values() ?? []) if (ru > newest) newest = ru;
+		return newest;
 	}
 
 	handleRemoteRow(path: string, row: VaultFileRow, canMerge: boolean): boolean {
 		const entry = this.entries.get(path);
 		if (!entry) return false;
 		const session = entry.session;
+		if (!row.deleted && !row.is_binary) this.remember(path, hashString(row.content ?? ""), row.updated_at);
 		if (!row.device_id) return true;
-		if (row.device_id === this.host.settings.deviceId || this.wasLive(path, row.device_id, session)) return true;
+		if (row.device_id === this.host.settings.deviceId || this.isPeer(row.device_id, session)) return true;
 
 		const current = session.text.toJSON();
 		if ((row.content ?? "") === current) return true;
@@ -284,7 +330,7 @@ export class LiveManager implements BindingHost, LiveHooks {
 		if (!session.presenceSynced && !timedOut) return;
 		window.clearTimeout(waiting.timer);
 		this.waitingRows.delete(path);
-		if (waiting.row.device_id && this.wasLive(path, waiting.row.device_id, session)) return;
+		if (waiting.row.device_id && this.isPeer(waiting.row.device_id, session)) return;
 		this.resolveRow(session, waiting.row, waiting.canMerge && session.text.toJSON() === waiting.text);
 	}
 
@@ -292,11 +338,28 @@ export class LiveManager implements BindingHost, LiveHooks {
 		const remote = row.content ?? "";
 		const current = session.text.toJSON();
 		if (remote === current) return;
-		if (canMerge || covers(remote, current)) {
+		const fastForward = () => {
 			this.replaceText(session, remote);
+			this.baseRu.set(session, row.updated_at);
+		};
+		const live = row.device_id ? this.wasLive(session.path, row.device_id, session) : false;
+		if (covers(current, remote)) {
+			// Everything in it is already here. Either it's an older snapshot, or the other device deleted something.
+			if (canMerge && !live) fastForward();
 			return;
 		}
-		if (covers(current, remote)) return;
+		if (covers(remote, current)) {
+			fastForward();
+			return;
+		}
+		// Typing from a device that was editing with this one already arrived live.
+		if (live) return;
+		if (canMerge) {
+			fastForward();
+			return;
+		}
+		const seen = this.known.get(session.path)?.get(hashString(remote));
+		if (seen !== undefined && seen <= (this.baseRu.get(session) ?? "")) return;
 		void this.saveCopy(session.path, remote, row.device_name || "another device");
 	}
 
@@ -310,13 +373,53 @@ export class LiveManager implements BindingHost, LiveHooks {
 		}, ORIGIN_EXTERNAL);
 	}
 
-	// Another device's copy of the note won. Keep anything this device had that the winner doesn't.
+	// This device joined a note that another device already had open, and took that device's text.
+	// Work out whether this device's own text had anything the other one is missing.
 	private onReset(session: LiveSession, previous: string): void {
+		if (!previous.trim() || previous === session.text.toJSON()) return;
+		this.settleReset(session, previous, 0);
+	}
+
+	private settleReset(session: LiveSession, previous: string, attempt: number): void {
+		if (this.entries.get(session.path)?.session !== session) return;
 		const now = session.text.toJSON();
-		if (previous === now || !previous.trim()) return;
+		if (now === previous) return;
+		const versions = this.known.get(session.path);
+		const ours = versions?.get(hashString(previous));
+		const theirs = versions?.get(hashString(now));
+
+		if (ours !== undefined) {
+			// This device hadn't edited: its text was a version already saved on the server.
+			if (theirs !== undefined) {
+				if (ours > theirs) this.replaceText(session, previous);
+				return;
+			}
+			if (ours < this.newestKnown(session.path) || covers(now, previous)) return;
+			// Ours is the newest saved version and the other text is missing part of it.
+			if (covers(previous, now)) {
+				this.replaceText(session, previous);
+				return;
+			}
+			if (attempt === 0) {
+				window.setTimeout(() => this.settleReset(session, previous, 1), SETTLE_MS);
+				return;
+			}
+			void this.saveCopy(session.path, previous, this.host.settings.deviceName || defaultDeviceName());
+			return;
+		}
+
+		const base = this.baseRu.get(session) ?? "";
+		if (theirs !== undefined && theirs <= base) {
+			this.replaceText(session, previous);
+			return;
+		}
 		if (covers(now, previous)) return;
 		if (covers(previous, now)) {
 			this.replaceText(session, previous);
+			return;
+		}
+		if (attempt === 0) {
+			window.setTimeout(() => this.settleReset(session, previous, 1), SETTLE_MS);
 			return;
 		}
 		void this.saveCopy(session.path, previous, this.host.settings.deviceName || defaultDeviceName());

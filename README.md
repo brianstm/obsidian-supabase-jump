@@ -95,6 +95,10 @@ When a note is open on more than one device, the devices talk to each other dire
 
 If a note was changed on two devices while they couldn't reach each other, the plugin first checks whether one version already contains the other. If it does, it just keeps the fuller one. If both have something the other doesn't, you'll get a copy named like `My note (conflict iPhone 2026-11-20 1405).md`. Look through both, keep what you need, and delete the copy. If you'd rather keep only the newest version, change **When a note changed on two devices** in settings.
 
+A device that was only behind (it was closed or offline and missed some changes) never makes a copy. Uploads only replace the version the device last saw on the server, so an old copy of a note can't overwrite newer edits.
+
+Notes keep their creation and modified time when they sync, so sorting by created date matches across devices. iOS may not let apps change a file's creation time, so new notes pulled to an iPhone can still show the time they arrived.
+
 ### Version history
 
 Run **Show version history of this note** from the command palette, or right click a note and pick **Version history**. A snapshot is saved when you start editing a note after a 10 minute break, so you get a version for every editing session without flooding your database.

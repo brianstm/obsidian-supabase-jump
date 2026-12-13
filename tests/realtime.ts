@@ -22,6 +22,18 @@ export class FakeRealtime {
 		return set;
 	}
 
+	disconnect(owner: string): void {
+		for (const [topic, members] of this.topics) {
+			for (const ch of [...members]) {
+				if (ch.owner !== owner) continue;
+				ch.state = "errored";
+				ch.presence = null;
+				members.delete(ch);
+			}
+			this.syncPresence(topic);
+		}
+	}
+
 	syncPresence(topic: string): void {
 		for (const ch of this.members(topic)) ch.emit("presence", "sync", {});
 	}

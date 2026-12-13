@@ -20,6 +20,7 @@ function device(hub: FakeRealtime, id: string, name: string) {
 		sync: {
 			state: { get: (p: string) => (synced.has(p) ? { h: hashString(synced.get(p)!) } : undefined) },
 			ensureFolder: async () => {},
+			refreshLive: async () => {},
 		},
 		onPeersChanged() {},
 	};
@@ -181,7 +182,7 @@ test("two live sessions that started from different text keep both sides", async
 	await tick(30);
 	const phone = device(hub, "phone", "iPhone");
 	phone.open("base\nphone line");
-	await tick(150);
+	await tick(4500);
 	assert.equal(phone.text(), mac.text());
 	const kept = [...phone.copies.values(), ...mac.copies.values()];
 	assert.ok(kept.includes("base\nphone line"), "the losing side was saved as a copy");
