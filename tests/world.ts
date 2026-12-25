@@ -1,7 +1,8 @@
-import * as Y from "yjs";
+import { EditorState } from "@codemirror/state";
+import { editorInfoField } from "obsidian";
 import { SyncEngine } from "../src/sync";
 import { LiveManager } from "../src/live/manager";
-import { LiveSession } from "../src/live/session";
+import { LiveBinding } from "../src/live/binding";
 import { commonDiff } from "../src/utils";
 import { FakeServer, FakeVault, tick } from "./helpers";
 import { FakeRealtime } from "./realtime";
@@ -30,84 +31,78 @@ class DeviceVault extends FakeVault {
 	}
 }
 
+// Stands in for Obsidian's markdown view. It runs the plugin's real editor binding on real CodeMirror
+// state, and loads notes in the same order: the file changes first, the text follows once it's read.
 export class Editor {
-	primary = false;
-	session: LiveSession | null = null;
-	private unobserve: (() => void) | null = null;
-	private unlisten: (() => void) | null = null;
+	file: { path: string; extension: string } | null = null;
+	state: EditorState;
+	binding: LiveBinding;
+	hasFocus = false;
+	dom = {};
 
-	constructor(
-		private device: Device,
-		readonly path: string,
-		public text: string,
-	) {}
-
-	bind(session: LiveSession, primary: boolean): void {
-		this.unbind();
-		this.session = session;
-		this.primary = primary;
-		this.unlisten = session.onEvent((kind) => {
-			if (kind === "reset") {
-				this.observe();
-				this.reconcileFromDoc();
-			}
-		});
-		this.observe();
+	constructor(private device: Device) {
+		this.state = this.makeState("");
+		this.binding = new LiveBinding(device.live!, this as Any);
 	}
 
-	private observe(): void {
-		this.unobserve?.();
-		const session = this.session;
-		if (!session) return;
-		const ytext = session.text;
-		const handler = (_e: unknown, tr: Y.Transaction) => {
-			if (tr.origin === this) return;
-			this.show(ytext.toJSON());
-		};
-		ytext.observe(handler);
-		this.unobserve = () => ytext.unobserve(handler);
+	private makeState(doc: string): EditorState {
+		return EditorState.create({ doc, extensions: [editorInfoField.init(() => this as Any)] });
 	}
 
-	reconcileFromDoc(): void {
-		if (this.session) this.show(this.session.text.toJSON());
+	private setText(text: string): void {
+		this.binding.destroy();
+		this.state = this.makeState(text);
+		this.binding = new LiveBinding(this.device.live!, this as Any);
 	}
 
-	setPrimary(primary: boolean): void {
-		this.primary = primary;
+	get text(): string {
+		return this.state.doc.toString();
 	}
 
-	unbind(): void {
-		this.unobserve?.();
-		this.unlisten?.();
-		this.unobserve = null;
-		this.unlisten = null;
-		this.session = null;
+	get path(): string | null {
+		return this.file?.path ?? null;
 	}
 
-	private show(text: string): void {
-		if (text === this.text) return;
-		this.text = text;
-		this.device.editorSaved(this.path, text);
+	show(path: string): void {
+		this.file = { path, extension: "md" };
+		this.setText(this.device.vault.text(path) ?? "");
+	}
+
+	async load(path: string, readMs: number): Promise<void> {
+		const file = { path, extension: "md" };
+		this.file = file;
+		await tick(readMs);
+		if (this.file === file) this.setText(this.device.vault.text(path) ?? "");
+	}
+
+	dispatch(spec: Any): void {
+		const startState = this.state;
+		const tr = startState.update(spec);
+		this.state = tr.state;
+		this.binding.update({
+			view: this,
+			state: this.state,
+			startState,
+			transactions: [tr],
+			changes: tr.changes,
+			docChanged: tr.docChanged,
+			selectionSet: tr.selection !== undefined,
+			focusChanged: false,
+		} as Any);
+		if (tr.docChanged && this.file) this.device.editorSaved(this.file.path, this.text);
 	}
 
 	typeInto(next: string): void {
-		const session = this.session;
-		if (session) {
-			const diff = commonDiff(session.text.toJSON(), next);
-			if (diff) {
-				session.doc.transact(() => {
-					if (diff.deleteCount > 0) session.text.delete(diff.start, diff.deleteCount);
-					if (diff.insert) session.text.insert(diff.start, diff.insert);
-				}, this);
-			}
-		}
-		this.text = next;
-		this.device.editorSaved(this.path, next);
+		const diff = commonDiff(this.text, next);
+		if (diff) this.dispatch({ changes: { from: diff.start, to: diff.start + diff.deleteCount, insert: diff.insert } });
 	}
 
 	fromDisk(text: string): void {
-		if (text === this.text) return;
 		this.typeInto(text);
+	}
+
+	close(): void {
+		this.binding.destroy();
 	}
 }
 
@@ -145,7 +140,7 @@ export class Device {
 			lastSyncTime: 0,
 			liveEditing: true,
 			showCursors: true,
-			showPresence: true,
+			showPresence: false,
 		};
 		const client = { ...this.world.server.client(), ...this.world.hub.client(this.id) };
 		const connection: Any = { client, userId: "u", ready: true, disposed: false, markOffline() {} };
@@ -165,7 +160,7 @@ export class Device {
 			saveSettings: async () => {},
 			onActivity() {},
 			pluginDir: ".obsidian/plugins/supabase-jump",
-			version: "1.2.5",
+			version: "1.2.6",
 		});
 		const live = new LiveManager({ app, settings, connection, sync: engine, onPeersChanged() {} });
 		engine.live = live;
@@ -181,10 +176,9 @@ export class Device {
 	}
 
 	private attach(path: string): void {
-		const editor = new Editor(this, path, this.vault.text(path) ?? "");
+		const editor = new Editor(this);
 		this.editors.set(path, editor);
-		(this.live as Any).register(editor);
-		this.live!.attach(editor as Any);
+		editor.show(path);
 	}
 
 	async open(path: string): Promise<void> {
@@ -197,18 +191,28 @@ export class Device {
 
 	async close(path: string): Promise<void> {
 		this.openPaths.delete(path);
-		const editor = this.editors.get(path);
-		if (editor && this.live) {
-			this.live.detach(editor as Any);
-			(this.live as Any).unregister(editor);
-		}
+		this.editors.get(path)?.close();
 		this.editors.delete(path);
 		await tick(20);
+	}
+
+	// Taps another note in the same tab. Reading it from disk can take a while on a busy phone.
+	async switchTo(from: string, to: string, readMs: number): Promise<void> {
+		const editor = this.editors.get(from)!;
+		this.editors.delete(from);
+		this.openPaths.delete(from);
+		this.editors.set(to, editor);
+		this.openPaths.add(to);
+		const loaded = editor.load(to, readMs);
+		editor.dispatch({});
+		await loaded;
+		await tick(250);
 	}
 
 	editorSaved(path: string, text: string): void {
 		this.vault.set(path, text);
 		if (!this.asleep) this.engine?.onLocalCreateOrModify(path);
+		this.live?.fileSaved(path);
 	}
 
 	text(path: string): string | undefined {

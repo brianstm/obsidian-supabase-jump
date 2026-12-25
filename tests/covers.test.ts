@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { covers } from "../src/utils";
+import { covers, related } from "../src/utils";
 
 test("text that only grew covers the older text", () => {
 	assert.ok(covers("hello world", "hello"));
@@ -33,4 +33,11 @@ test("two devices that each added something different do not cover each other", 
 
 test("blank lines are ignored", () => {
 	assert.ok(covers("a\nb", "a\n\n\nb"));
+});
+
+test("an edited note is related to its older text, a different note isn't", () => {
+	assert.ok(related("a\nb\nc\nd", "a\nb changed\nc\nd\ne"));
+	assert.ok(related("# Main\none\ntwo\nthree", "# Main\none"));
+	assert.ok(related("a single long line of text", "a single long line of text, longer"));
+	assert.ok(!related("# Main\nyears of work\ndo not lose", "Shopping\nmilk\neggs"));
 });

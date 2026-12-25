@@ -139,7 +139,16 @@ export class LiveBinding {
 		this.unobserve = () => ytext.unobserve(handler);
 	}
 
+	// The view can already point at another note while this one's text is still in the editor.
+	private get onSessionNote(): boolean {
+		return this.session !== null && this.currentPath() === this.session.path;
+	}
+
 	private dispatchRemote(changes: ChangeSpec | ChangeSpec[]): void {
+		if (!this.onSessionNote) {
+			this.redraw();
+			return;
+		}
 		try {
 			this.view.dispatch({
 				changes,
@@ -161,7 +170,7 @@ export class LiveBinding {
 
 	private pushDiffToDoc(): void {
 		const session = this.session;
-		if (!session) return;
+		if (!session || !this.onSessionNote) return;
 		const ytext = session.text;
 		const diff = commonDiff(ytext.toJSON(), this.text);
 		if (!diff) return;

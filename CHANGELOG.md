@@ -5,6 +5,22 @@ All notable changes to SupaBase Jump will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.6] - 2026-12-25
+
+### Fixed
+
+- A note could be completely replaced by the text of another note, on every device and with no conflict copy. When you switch notes, Obsidian changes the file first and loads its text a moment later. If that took longer than usual, for example while a phone was starting up, live editing could mistake the previous note's text for the new note. Live editing now only starts once the text in the editor matches the file on disk
+- Live changes are never written into an editor that has already moved on to another note
+- If two versions of a note have almost nothing in common, neither one replaces the other during live editing. The note stays as it is and the other text is saved as a conflict copy
+- An image or other attachment that was renamed or moved and replaced before the rename synced kept its old content on the server and on other devices. The same happened when it was replaced first and then renamed. The new content is now uploaded
+- After updating, each device checks its attachments once and uploads the ones where the server has a different size than it should. This repairs files that were already stuck
+- Attachments are no longer read from an outdated cache for up to an hour after they change
+- If two devices replaced the same attachment while apart, the second upload could overwrite the first before the conflict was noticed. Both files are now kept
+
+### Changed
+
+- The device tests now run the plugin's real editor code and load notes in the same order Obsidian does, including slow loads
+
 ## [1.2.5] - 2026-12-13
 
 ### Fixed

@@ -8,6 +8,9 @@ Object.defineProperty(globalThis, "navigator", { value: { onLine: true }, config
 
 export const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 
+const toBuffer = (s: string): ArrayBuffer => new Uint8Array(Buffer.from(s, "utf8")).buffer as ArrayBuffer;
+const fromBuffer = (b: ArrayBuffer): string => Buffer.from(b).toString("utf8");
+
 export class FakeVault {
 	files = new Map<string, { text: string; mtime: number; ctime?: number }>();
 	trashed: string[] = [];
@@ -42,6 +45,15 @@ export class FakeVault {
 		return f ? { path: p, extension: p.split(".").pop(), stat: { mtime: f.mtime, ctime: f.ctime, size: f.text.length } } : null;
 	};
 	read = async (f: { path: string }) => this.files.get(f.path)?.text ?? "";
+	readBinary = async (f: { path: string }) => toBuffer(this.files.get(f.path)?.text ?? "");
+	createBinary = async (p: string, d: ArrayBuffer, times?: { ctime?: number; mtime?: number }) => this.set(p, fromBuffer(d), times);
+	modifyBinary = async (f: { path: string }, d: ArrayBuffer, times?: { mtime?: number }) => this.set(f.path, fromBuffer(d), times);
+	rename(from: string, to: string): void {
+		const file = this.files.get(from);
+		if (!file) return;
+		this.files.delete(from);
+		this.files.set(to, file);
+	}
 	cachedRead = this.read;
 	create = async (p: string, d: string, times?: { ctime?: number; mtime?: number }) => this.set(p, d, times);
 	modify = async (f: { path: string }, d: string, times?: { mtime?: number }) => this.set(f.path, d, times);
@@ -56,6 +68,8 @@ export interface ServerRow extends VaultFileRow {
 export class FakeServer {
 	rows = new Map<string, Any>();
 	storage = new Map<string, string>();
+	uploads: { path: string; cacheControl?: string }[] = [];
+	downloads: { path: string; cache?: string }[] = [];
 	versions: { file_id: string; content: string; at: number }[] = [];
 	seq = 0;
 
@@ -170,20 +184,34 @@ export class FakeServer {
 			return q;
 		};
 		const bucket = {
-			upload: async (p: string, body: Any) => {
-				server.storage.set(p, typeof body?.text === "function" ? await body.text() : String(body));
+			upload: async (p: string, body: Any, opts?: Any) => {
+				const text = typeof body?.text === "function" ? await body.text() : body instanceof ArrayBuffer ? fromBuffer(body) : String(body);
+				server.storage.set(p, text);
+				server.uploads.push({ path: p, cacheControl: opts?.cacheControl });
 				return { error: null };
 			},
-			download: async (p: string) => ({ data: server.storage.has(p) ? new Blob([server.storage.get(p)!]) : null, error: null }),
-			list: async (dir: string) => ({
-				data: [...server.storage.keys()].filter((k) => k.startsWith(dir + "/")).map((k) => ({ name: k.slice(dir.length + 1) })),
+			download: async (p: string, _opts?: Any, params?: Any) => {
+				server.downloads.push({ path: p, cache: params?.cache });
+				return { data: server.storage.has(p) ? new Blob([server.storage.get(p)!]) : null, error: null };
+			},
+			list: async (dir: string, opts?: Any) => ({
+				data: [...server.storage.entries()]
+					.filter(([k]) => k.startsWith(dir + "/") && !k.slice(dir.length + 1).includes("/"))
+					.map(([k, v]) => ({ name: k.slice(dir.length + 1), metadata: { size: Buffer.byteLength(v) } }))
+					.slice(opts?.offset ?? 0, (opts?.offset ?? 0) + (opts?.limit ?? 100)),
 				error: null,
 			}),
 			remove: async (keys: string[]) => {
 				for (const k of keys) server.storage.delete(k);
 				return { error: null };
 			},
-			move: async () => ({ error: null }),
+			move: async (from: string, to: string) => {
+				const body = server.storage.get(from);
+				if (body === undefined) return { error: { message: "Object not found" } };
+				server.storage.delete(from);
+				server.storage.set(to, body);
+				return { error: null };
+			},
 		};
 		return {
 			from,

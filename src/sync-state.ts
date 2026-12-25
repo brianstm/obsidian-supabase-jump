@@ -14,6 +14,7 @@ interface StateFile {
 	vaultId: string;
 	deviceId?: string;
 	cursor: string;
+	uploadsChecked?: boolean;
 	files: Record<string, FileEntry>;
 }
 
@@ -25,6 +26,7 @@ export class SyncState {
 	private deviceId = "";
 	private filePath = "";
 	cursor = "";
+	uploadsChecked = false;
 	migrated = false;
 	private saveTimer: number | null = null;
 	private dirty = false;
@@ -41,6 +43,7 @@ export class SyncState {
 		await this.flush();
 		this.files.clear();
 		this.cursor = "";
+		this.uploadsChecked = false;
 		this.migrated = false;
 		this.vaultId = vaultId;
 		this.deviceId = deviceId;
@@ -58,6 +61,7 @@ export class SyncState {
 			if (!parsed || parsed.version !== 1 || parsed.vaultId !== vaultId) return;
 			if (parsed.deviceId && parsed.deviceId !== deviceId) return;
 			this.cursor = parsed.cursor ?? "";
+			this.uploadsChecked = parsed.uploadsChecked === true;
 			for (const [path, entry] of Object.entries(parsed.files ?? {})) {
 				this.files.set(path, entry);
 			}
@@ -103,6 +107,11 @@ export class SyncState {
 		}
 	}
 
+	markUploadsChecked(): void {
+		this.uploadsChecked = true;
+		this.touch();
+	}
+
 	reset(): void {
 		this.files.clear();
 		this.cursor = "";
@@ -130,6 +139,7 @@ export class SyncState {
 			vaultId: this.vaultId,
 			deviceId: this.deviceId,
 			cursor: this.cursor,
+			uploadsChecked: this.uploadsChecked,
 			files: Object.fromEntries(this.files),
 		};
 		try {

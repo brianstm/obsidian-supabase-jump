@@ -219,3 +219,21 @@ test("a device that just left the note is still treated as live for a while", as
 		phone.manager.disable();
 	}
 });
+
+test("issue 20: text that has nothing to do with the note becomes a copy, never a replacement", async () => {
+	const hub = new FakeRealtime();
+	const mac = device(hub, "mac", "Mac");
+	const phone = device(hub, "phone", "iPhone");
+	const main = "# Main\n- years of work\n- do not lose";
+	const m = phone.manager as Any;
+	phone.synced.set(PATH, main);
+	mac.open(main);
+	await tick(20);
+	phone.open("Shopping\nmilk\neggs");
+	m.remember(PATH, hashString(main), "2026-01-01");
+	m.baseRu.set(m.entries.get(PATH).session, "2026-01-01");
+	await tick(4500);
+	assert.equal(mac.text(), main);
+	assert.equal(phone.text(), main);
+	assert.deepEqual([...phone.copies.values()], ["Shopping\nmilk\neggs"]);
+});

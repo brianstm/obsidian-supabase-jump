@@ -508,13 +508,18 @@ export class SyncEngine {
 		};
 
 		if (isBinary(path)) {
-			if (!opts.force && entry && entry.lm === stat.mtime && entry.ls === stat.size) return;
+			if (!opts.force) {
+				if (entry && entry.lm === stat.mtime && entry.ls === stat.size) return;
+				// Check before uploading, since the upload itself replaces the other device's file.
+				const row = await this.fetchRow(path);
+				if (row && row.updated_at !== entry?.ru) return this.applyRow(row, { allowPush: true });
+			}
 			const file = this.vault.getFileByPath(path);
 			const data = file ? await this.vault.readBinary(file) : await this.vault.adapter.readBinary(path);
 			const storagePath = toStoragePath(this.userId, vaultId, path);
 			const { error: uploadErr } = await this.client.storage
 				.from(STORAGE_BUCKET)
-				.upload(storagePath, data, { upsert: true });
+				.upload(storagePath, data, { upsert: true, cacheControl: "0" });
 			if (uploadErr) throw new Error(`upload failed, ${uploadErr.message}`);
 			const ru = await this.save({ ...base, is_binary: true, storage_path: storagePath, content: null }, entry, opts);
 			if (ru === null) return this.resolveRace(path);
@@ -652,7 +657,8 @@ export class SyncEngine {
 			const oldKey = toStoragePath(this.userId, vaultId, from);
 			const newKey = toStoragePath(this.userId, vaultId, to);
 			const stat = await this.statLocal(to);
-			if (stat) {
+			// If the content changed too, moving the old upload isn't enough and the file is uploaded again below.
+			if (stat && stat.mtime === entry.lm && stat.size === entry.ls) {
 				const { error: moveErr } = await this.client.storage.from(STORAGE_BUCKET).move(oldKey, newKey);
 				if (!moveErr) {
 					const ru = await this.upsert({
@@ -731,7 +737,7 @@ export class SyncEngine {
 	private async pullRow(row: VaultFileRow, targetPath = row.path): Promise<void> {
 		if (row.is_binary) {
 			if (!row.storage_path) throw new Error("missing storage path");
-			const { data, error } = await this.client.storage.from(STORAGE_BUCKET).download(row.storage_path);
+			const { data, error } = await this.client.storage.from(STORAGE_BUCKET).download(row.storage_path, {}, { cache: "no-store" });
 			if (error || !data) throw new Error(`download failed, ${error?.message ?? "no data"}`);
 			const buffer = await data.arrayBuffer();
 			await this.writeBinary(targetPath, buffer, targetPath === row.path ? rowTimes(row) : undefined);
@@ -1146,6 +1152,9 @@ export class SyncEngine {
 			}
 			if (this.cancelled(run)) return;
 
+			await this.repairUploads(rows, run);
+			if (this.cancelled(run)) return;
+
 			this.state.setCursor(newest);
 			await this.state.flush();
 			this.settings.lastSyncTime = Date.now();
@@ -1162,6 +1171,41 @@ export class SyncEngine {
 			this.handleError("Sync", err, silent);
 		} finally {
 			if (this.runId === run) this.end();
+		}
+	}
+
+	// Up to 1.2.5, an attachment replaced right after a rename could keep its old content on the server.
+	// Runs once per device and uploads again whatever doesn't match the size in the database.
+	private async repairUploads(rows: VaultFileRow[], run: number): Promise<void> {
+		if (this.state.uploadsChecked) return;
+		try {
+			const dir = `${this.userId}/${this.settings.vaultId}`;
+			const sizes = new Map<string, number>();
+			for (let offset = 0; ; offset += PAGE_SIZE) {
+				const { data, error } = await this.client.storage
+					.from(STORAGE_BUCKET)
+					.list(dir, { limit: PAGE_SIZE, offset, sortBy: { column: "name", order: "asc" } });
+				if (this.cancelled(run)) return;
+				if (error) throw error;
+				for (const o of data ?? []) {
+					const size = (o.metadata as { size?: number } | null)?.size;
+					if (typeof size === "number") sizes.set(`${dir}/${o.name}`, size);
+				}
+				if ((data?.length ?? 0) < PAGE_SIZE) break;
+			}
+			for (const row of rows) {
+				if (this.cancelled(run)) return;
+				if (!row.is_binary || row.deleted || !row.storage_path) continue;
+				if (sizes.get(row.storage_path) === row.size) continue;
+				const entry = this.state.get(row.path);
+				const stat = await this.statLocal(row.path);
+				if (!stat || stat.size !== row.size || entry?.ru !== row.updated_at) continue;
+				if (entry.lm !== stat.mtime || entry.ls !== stat.size) continue;
+				await this.pushPath(row.path, { force: true });
+			}
+			this.state.markUploadsChecked();
+		} catch (err) {
+			console.warn("Supabase jump: could not check uploaded attachments, will try again next time", err);
 		}
 	}
 

@@ -111,6 +111,19 @@ export function covers(newer: string, older: string): boolean {
 	return older.split("\n").every((line) => !line.trim() || lines.has(line));
 }
 
+// False when two texts have so little in common that one can't be an edit of the other.
+export function related(a: string, b: string): boolean {
+	const lines = (s: string) => new Set(s.split("\n").map((l) => l.trim()).filter(Boolean));
+	const la = lines(a);
+	const lb = lines(b);
+	if (la.size === 0 || lb.size === 0) return true;
+	let shared = 0;
+	for (const line of la) if (lb.has(line)) shared++;
+	if (shared * 2 >= Math.min(la.size, lb.size)) return true;
+	const d = commonDiff(a, b);
+	return !d || (a.length - d.deleteCount) * 2 >= Math.min(a.length, b.length);
+}
+
 export function commonDiff(
 	from: string,
 	to: string,

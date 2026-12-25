@@ -1,3 +1,5 @@
+import { StateField } from "@codemirror/state";
+
 type Any = any;
 
 function chain(): Any {
@@ -61,7 +63,7 @@ export class Setting {
 	}
 }
 
-export const editorInfoField = {};
+export const editorInfoField = StateField.define<Any>({ create: () => null, update: (v) => v });
 export function setTooltip(): void {}
 export function setIcon(): void {}
 export class App {}

@@ -2,7 +2,7 @@ import { App, Notice } from "obsidian";
 import { Connection } from "../supabase";
 import { SupaBaseJumpSettings, defaultDeviceName } from "../settings";
 import { LiveHooks, SyncEngine, VaultFileRow } from "../sync";
-import { commonDiff, conflictPath, covers, hash32, hashString, randomId } from "../utils";
+import { commonDiff, conflictPath, covers, hash32, hashString, randomId, related } from "../utils";
 import { BindingHost, LiveBinding } from "./binding";
 import { LiveSession, ORIGIN_EXTERNAL, PeerInfo, SessionHost } from "./session";
 
@@ -13,10 +13,18 @@ const PEER_COLORS = [
 
 const MAX_LIVE_CHARS = 1_500_000;
 const ATTACH_DELAY_MS = 120;
+const ATTACH_MAX_DELAY_MS = 1000;
+const ATTACH_TRIES = 20;
 const CLOSE_GRACE_MS = 3000;
 const LIVE_MEMORY_MS = 2 * 60 * 1000;
 const PRESENCE_WAIT_MS = 4000;
 const SETTLE_MS = 4000;
+
+interface Pending {
+	path: string;
+	tries: number;
+	timer: number;
+}
 
 interface Entry {
 	session: LiveSession;
@@ -35,7 +43,7 @@ export interface LiveManagerHost {
 export class LiveManager implements BindingHost, LiveHooks {
 	private bindings = new Set<LiveBinding>();
 	private entries = new Map<string, Entry>();
-	private pending = new Map<LiveBinding, number>();
+	private pending = new Map<LiveBinding, Pending>();
 	private enabled = false;
 	private privateChannels = true;
 	private me: PeerInfo | null = null;
@@ -80,7 +88,7 @@ export class LiveManager implements BindingHost, LiveHooks {
 
 	disable(): void {
 		this.enabled = false;
-		for (const timer of this.pending.values()) window.clearTimeout(timer);
+		for (const p of this.pending.values()) window.clearTimeout(p.timer);
 		this.pending.clear();
 		for (const w of this.waitingRows.values()) window.clearTimeout(w.timer);
 		this.waitingRows.clear();
@@ -121,16 +129,71 @@ export class LiveManager implements BindingHost, LiveHooks {
 	}
 
 	attach(binding: LiveBinding): void {
-		if (!this.enabled || !binding.path) return;
-		const existing = this.pending.get(binding);
-		if (existing !== undefined) window.clearTimeout(existing);
-		const path = binding.path;
-		// Wait a moment so the editor has loaded the file before we seed from it.
-		const timer = window.setTimeout(() => {
+		this.cancelPending(binding);
+		if (!this.enabled) return;
+		binding.path = binding.currentPath();
+		if (!binding.path) return;
+		const pending: Pending = { path: binding.path, tries: 0, timer: 0 };
+		this.pending.set(binding, pending);
+		this.scheduleAttach(binding, pending, ATTACH_DELAY_MS);
+	}
+
+	private scheduleAttach(binding: LiveBinding, pending: Pending, delay: number): void {
+		window.clearTimeout(pending.timer);
+		pending.timer = window.setTimeout(() => void this.tryAttach(binding, pending), delay);
+	}
+
+	// When you switch notes, Obsidian changes the file first and swaps the text once it's read from disk.
+	// Until then the editor still shows the previous note, so only go live when the text matches the file.
+	private async tryAttach(binding: LiveBinding, pending: Pending): Promise<void> {
+		const { path } = pending;
+		const waiting = () => this.pending.get(binding) === pending;
+		if (!waiting()) return;
+		if (binding.currentPath() !== path) {
+			this.attach(binding);
+			return;
+		}
+		const text = binding.text;
+		const saved = await this.savedText(path);
+		if (!waiting()) return;
+		if (binding.currentPath() !== path) {
+			this.attach(binding);
+			return;
+		}
+		if (saved !== null && saved === text) {
 			this.pending.delete(binding);
-			if (binding.path === path && this.enabled && this.bindings.has(binding)) this.doAttach(binding, path);
-		}, ATTACH_DELAY_MS);
-		this.pending.set(binding, timer);
+			this.doAttach(binding, path);
+			return;
+		}
+		// Not loaded yet, or there is typing that isn't saved. After a while only the next save is checked.
+		pending.tries++;
+		if (pending.tries < ATTACH_TRIES) {
+			this.scheduleAttach(binding, pending, Math.min(ATTACH_DELAY_MS * 2 ** pending.tries, ATTACH_MAX_DELAY_MS));
+		}
+	}
+
+	private async savedText(path: string): Promise<string | null> {
+		const { vault } = this.host.app;
+		const file = vault.getFileByPath(path);
+		if (!file) return null;
+		try {
+			return (await vault.read(file)).replace(/\r\n?/g, "\n");
+		} catch {
+			return null;
+		}
+	}
+
+	fileSaved(path: string): void {
+		for (const [binding, pending] of this.pending) {
+			if (pending.path === path) this.scheduleAttach(binding, pending, 0);
+		}
+	}
+
+	private cancelPending(binding: LiveBinding): void {
+		const pending = this.pending.get(binding);
+		if (!pending) return;
+		window.clearTimeout(pending.timer);
+		this.pending.delete(binding);
 	}
 
 	private doAttach(binding: LiveBinding, path: string): void {
@@ -139,7 +202,7 @@ export class LiveManager implements BindingHost, LiveHooks {
 
 		let entry = this.entries.get(path);
 		let reused = true;
-		if (entry && entry.bindings.length === 0 && entry.session.peers.size === 0) {
+		if (entry && entry.bindings.length === 0 && (entry.session.peers.size === 0 || entry.session.text.toJSON() !== text)) {
 			if (entry.closeTimer !== null) window.clearTimeout(entry.closeTimer);
 			this.retire(entry.session);
 			this.entries.delete(path);
@@ -201,11 +264,7 @@ export class LiveManager implements BindingHost, LiveHooks {
 	}
 
 	detach(binding: LiveBinding): void {
-		const pending = this.pending.get(binding);
-		if (pending !== undefined) {
-			window.clearTimeout(pending);
-			this.pending.delete(binding);
-		}
+		this.cancelPending(binding);
 		const session = binding.session;
 		if (!session) return;
 		const entry = this.entries.get(session.path);
@@ -409,7 +468,7 @@ export class LiveManager implements BindingHost, LiveHooks {
 		}
 
 		const base = this.baseRu.get(session) ?? "";
-		if (theirs !== undefined && theirs <= base) {
+		if (theirs !== undefined && theirs <= base && related(previous, now)) {
 			this.replaceText(session, previous);
 			return;
 		}

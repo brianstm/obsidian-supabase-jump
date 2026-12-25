@@ -386,7 +386,9 @@ export default class SupaBaseJumpPlugin extends Plugin {
 		);
 		this.registerEvent(
 			vault.on("modify", (file: TAbstractFile) => {
-				if (file instanceof TFile) this.sync.onLocalCreateOrModify(file.path);
+				if (!(file instanceof TFile)) return;
+				this.sync.onLocalCreateOrModify(file.path);
+				this.live.fileSaved(file.path);
 			}),
 		);
 		this.registerEvent(
