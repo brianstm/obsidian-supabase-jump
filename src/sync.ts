@@ -162,6 +162,7 @@ export function decide(input: {
 export class SyncEngine {
 	readonly state: SyncState;
 	live: LiveHooks | null = null;
+	private settingsReplaced = false;
 
 	private queue = new Map<string, Op>();
 	private flushTimer: number | null = null;
@@ -895,8 +896,14 @@ export class SyncEngine {
 				if (row) await this.pullRow(row);
 				return;
 			case "conflict":
+			case "compare": {
 				if (!row) return;
 				if (await this.sameContent(path, row, stat)) return;
+				const first = decision === "compare";
+				if (this.isConfigPath(path)) {
+					await this.settleConfig(path, row, stat, first);
+					return;
+				}
 				if (!row.is_binary) {
 					const local = this.live?.currentText(path) ?? (await this.readText(path));
 					const remote = row.content ?? "";
@@ -913,7 +920,7 @@ export class SyncEngine {
 						return;
 					}
 				}
-				if (this.settings.conflictMode === "keep-both") {
+				if (this.settings.conflictMode === "keep-both" && !(first && row.is_binary)) {
 					await this.keepBoth(row);
 				} else if ((stat?.mtime ?? 0) > row.mtime) {
 					await this.pushPath(path, { force: true });
@@ -921,31 +928,41 @@ export class SyncEngine {
 					await this.pullRow(row);
 				}
 				return;
-			case "compare":
-				if (!row) return;
-				if (await this.sameContent(path, row, stat)) return;
-				if (!row.is_binary) {
-					const local = this.live?.currentText(path) ?? (await this.readText(path));
-					const remote = row.content ?? "";
-					if (covers(remote, local)) {
-						await this.pullRow(row);
-						return;
-					}
-					if (covers(local, remote)) {
-						await this.pushPath(path, { force: true });
-						return;
-					}
-					if (await this.isOldVersion(row, local)) {
-						await this.pullRow(row);
-						return;
-					}
-					await this.keepBoth(row);
-					return;
-				}
-				if ((stat?.mtime ?? 0) >= row.mtime) await this.pushPath(path, { force: true });
-				else await this.pullRow(row);
-				return;
+			}
 		}
+	}
+
+	// Nothing reads a conflict copy of a settings file, so one version wins and the other goes to the history.
+	// A device that syncs a file for the first time takes the server's version, after that the newest wins.
+	private async settleConfig(
+		path: string,
+		row: VaultFileRow,
+		stat: { mtime: number; size: number } | null,
+		first: boolean,
+	): Promise<void> {
+		const local = row.is_binary ? null : await this.readText(path);
+		if (first && path.startsWith(`${this.host.pluginDir}/`)) {
+			// This plugin's own files: keep the version that is installed here until one of them is updated.
+			this.state.set(path, {
+				...(local === null ? {} : { h: hashString(local) }),
+				lm: stat?.mtime ?? 0,
+				ls: stat?.size ?? 0,
+				ru: row.updated_at,
+			});
+			return;
+		}
+		const localWins = !first && (stat?.mtime ?? 0) > row.mtime;
+		if (local !== null && this.hasHistory) {
+			await this.snapshot(path, localWins ? (row.content ?? "") : local).catch((err) =>
+				console.warn(`Supabase jump: could not keep the older version of "${path}"`, err),
+			);
+		}
+		if (localWins) {
+			await this.pushPath(path, { force: true });
+			return;
+		}
+		await this.pullRow(row);
+		if (first) this.settingsReplaced = true;
 	}
 
 	// The local text matches a version this note had on the server before, so this device
@@ -1159,6 +1176,11 @@ export class SyncEngine {
 			await this.state.flush();
 			this.settings.lastSyncTime = Date.now();
 			await this.host.saveSettings();
+
+			if (this.settingsReplaced) {
+				this.settingsReplaced = false;
+				new Notice("Supabase jump: this device now uses the Obsidian settings from your other devices. Restart Obsidian to load them.", 15000);
+			}
 
 			if (held.length > 0) {
 				if (!silent || !this.reviewDismissed) this.openDeleteReview(held);

@@ -28,20 +28,27 @@ export class FakeVault {
 	adapter = {
 		exists: async (p: string) => this.files.has(p),
 		read: async (p: string) => this.files.get(p)?.text ?? "",
-		write: async (p: string, d: string) => this.set(p, d),
+		readBinary: async (p: string) => toBuffer(this.files.get(p)?.text ?? ""),
+		write: async (p: string, d: string, times?: { ctime?: number; mtime?: number }) => this.set(p, d, times),
+		writeBinary: async (p: string, d: ArrayBuffer, times?: { ctime?: number; mtime?: number }) => this.set(p, fromBuffer(d), times),
 		remove: async (p: string) => void this.files.delete(p),
 		mkdir: async () => {},
 		stat: async (p: string) => {
 			const f = this.files.get(p);
-			return f ? { type: "file", mtime: f.mtime, size: f.text.length } : null;
+			return f ? { type: "file", mtime: f.mtime, ctime: f.ctime, size: f.text.length } : null;
 		},
 		trashLocal: async (p: string) => void this.files.delete(p),
-		list: async () => ({ files: [], folders: [] }),
+		list: async (dir: string) => {
+			const inside = [...this.files.keys()].filter((p) => p.startsWith(dir + "/")).map((p) => p.slice(dir.length + 1));
+			const folders = new Set(inside.filter((p) => p.includes("/")).map((p) => `${dir}/${p.split("/")[0]}`));
+			return { files: inside.filter((p) => !p.includes("/")).map((p) => `${dir}/${p}`), folders: [...folders] };
+		},
 	};
 	getFiles = () => [...this.files.keys()].filter((p) => !p.startsWith(".obsidian/")).map((p) => ({ path: p }));
 	getAbstractFileByPath = (p: string) => (this.files.has(p) ? { path: p } : null);
+	// Like Obsidian, files in the settings folder aren't part of the vault's file list.
 	getFileByPath = (p: string) => {
-		const f = this.files.get(p);
+		const f = p.startsWith(".obsidian/") ? undefined : this.files.get(p);
 		return f ? { path: p, extension: p.split(".").pop(), stat: { mtime: f.mtime, ctime: f.ctime, size: f.text.length } } : null;
 	};
 	read = async (f: { path: string }) => this.files.get(f.path)?.text ?? "";
@@ -68,6 +75,7 @@ export interface ServerRow extends VaultFileRow {
 export class FakeServer {
 	rows = new Map<string, Any>();
 	storage = new Map<string, string>();
+	hasHistory = true;
 	uploads: { path: string; cacheControl?: string }[] = [];
 	downloads: { path: string; cache?: string }[] = [];
 	versions: { file_id: string; content: string; at: number }[] = [];
@@ -151,7 +159,10 @@ export class FakeServer {
 				q.filters.every(([k, v]: [string, unknown]) => (Array.isArray(v) ? v.includes(row[k]) : row[k] === v));
 			q.then = (res: Any, rej: Any) => {
 				let data: Any = null;
-				if (_table === "vault_file_versions") {
+				if (_table === "vault_file_versions" && q.op === "insert") {
+					if (!server.hasHistory) return Promise.resolve({ data: null, error: { code: "42P01", message: "no table" } }).then(res, rej);
+					server.versions.push({ file_id: q.payload.file_id, content: q.payload.content, at: server.seq });
+				} else if (_table === "vault_file_versions") {
 					data = server.versions.filter((v) => match(v)).reverse().map((v) => ({ content: v.content }));
 				} else if (_table !== "vault_files") data = [];
 				else if (q.op === "upsert") {

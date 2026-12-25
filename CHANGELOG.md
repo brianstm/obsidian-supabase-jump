@@ -5,6 +5,18 @@ All notable changes to SupaBase Jump will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.7] - 2026-12-25
+
+### Fixed
+
+- Turning on settings sync on another device could replace the Obsidian settings on your main device. A device that syncs a settings file for the first time now takes the version that's already on the server, and tells you to restart Obsidian to load it. Settings files that only exist on the new device are still uploaded
+- **Keep the newest one** was ignored for notes the first time a device synced them. It now works there too
+
+### Changed
+
+- Files in the Obsidian settings folder no longer get conflict copies, since nothing ever reads them. If two devices change the same settings file, the newest change is kept. For text files, the other version is saved in the version history in your database
+- A device that joins keeps the version of SupaBase Jump it has installed, so it can't be swapped for an older one
+
 ## [1.2.6] - 2026-12-25
 
 ### Fixed

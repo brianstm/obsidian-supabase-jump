@@ -133,6 +133,10 @@ Under **Tools → Reset and clean up** you can:
 
 Syncing the `.obsidian` folder is off by default. Turn on **Obsidian settings folder → Sync settings, themes and plugins** if you want it. Note that it also syncs which plugins are turned on. Then, under **Keep separate for phone and computer**, pick things like your theme or hotkeys that should stay different on mobile and desktop. Your open tabs and layout are not synced by default, so switching devices won't move your tabs around.
 
+Turn it on first on the device whose settings you want to keep, and let it finish syncing. Other devices take over those settings when they join. Restart Obsidian on them afterwards, because many plugins only read their settings when they start.
+
+If two devices change the same settings file, the newest change is kept and there's no conflict copy. To leave a plugin out, add its folder to **Folders to skip** on every device, for example `.obsidian/plugins/home-tab`. Some plugins keep API keys in their settings, and those are stored in your database too.
+
 ## Self-hosting
 
 Everything the plugin needs (Postgres, Auth, Storage and Realtime) is part of the standard self-hosted Supabase setup. On a small server or Raspberry Pi, the [lite setup](SELF_HOSTING.md#lite-setup-for-small-servers-optional) skips the parts the plugin doesn't use and idles at around 800 MB of RAM. The short version:
